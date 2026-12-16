@@ -10,6 +10,11 @@ Chybí-li pro signál data, je None a jeho váha se rozdělí mezi ostatní — 
 se nehádá. Skóre se ale stáhne podle toho, kolik vah chybí (MIN_COVERAGE_FACTOR):
 jeden jediný signál (např. jen "levné za m²") už nedá 100 a 🔥. Vážná rizika (jen podíl, dražba, půdní prostor) skóre sráží na
 polovinu a nemovitost nikdy nedostane 🔥 — ve zprávě ale vidět je.
+
+Cena pod čtvrtinou mediánu podobných (SUSPECT_PRICE_RATIO) je skoro vždy chyba (cena v
+EUR, za podíl, dražba, špatně přečtená plocha): cenový signál ani odhad marže se
+nepočítají, 🔥 nebude a zpráva na to upozorní. V datech z prosince 2026 to byl např. dům "188 000"
+(ve skutečnosti EUR), který vycházel o 96 % levněji než okolí.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ DROP_FULL_PCT = 10.0             # zlevnění o 10 % = plné body za motivaci
 DOM_FULL_DAYS = 120              # 4 měsíce na trhu = plné body za motivaci
 SERIOUS_RISKS = {"share", "auction", "attic"}
 MIN_COVERAGE_FACTOR = 0.5        # se všemi signály ×1.0, s jediným malým signálem ~×0.6
+SUSPECT_PRICE_RATIO = 0.25       # Kč/m² pod čtvrtinou mediánu podobných = skoro jistě chybná cena
 
 
 def _clamp(x: float) -> float:
@@ -78,6 +84,7 @@ class ScoreResult:
     ppm2: float | None = None
     price_steps: list[tuple[int, str]] = field(default_factory=list)   # skutečné změny ceny [(cena, kdy)]
     listed_before_start: bool = False      # byl online už při spuštění sledování -> dny jsou "aspoň"
+    price_suspect: bool = False            # cena nesmyslně nízká proti podobným -> bez cenových signálů
 
     @property
     def vs_median_pct(self) -> float | None:
@@ -92,7 +99,7 @@ class ScoreResult:
             "market": asdict(self.market), "estimate": asdict(self.estimate) if self.estimate else None,
             "price_drop_pct": self.price_drop_pct, "days_on_market": self.days_on_market,
             "risks": self.risks, "hot": self.hot, "price_steps": self.price_steps,
-            "listed_before_start": self.listed_before_start,
+            "listed_before_start": self.listed_before_start, "price_suspect": self.price_suspect,
         }
 
 
@@ -152,14 +159,15 @@ def score_listing(
     s_stav, cond_label = _condition(lst)
     needs_work = (s_stav or 0) >= NEEDS_WORK_MIN or lst.building_condition in NEEDS_RENO_CONDITIONS
 
-    # cena vs medián
+    # cena vs medián (nesmyslně nízká cena = chyba v inzerátu, ne příležitost)
     s_cena: float | None = None
     ppm2 = lst.price_per_m2
-    if ppm2 is not None and market.median_ppm2:
+    suspect = bool(ppm2 and market.median_ppm2 and ppm2 < market.median_ppm2 * SUSPECT_PRICE_RATIO)
+    if ppm2 is not None and market.median_ppm2 and not suspect:
         s_cena = _clamp((1 - ppm2 / market.median_ppm2) / CENA_FULL_DISCOUNT)
 
     # marže (jen když nemovitost opravu opravdu potřebuje — u hotové by to byl nesmysl)
-    estimate = _estimate(lst, market, cfg) if needs_work else None
+    estimate = _estimate(lst, market, cfg) if needs_work and not suspect else None
     s_marze = _clamp(estimate.margin_pct / MARGIN_FULL_PCT) if estimate else None
 
     # motivace prodejce
@@ -202,5 +210,5 @@ def score_listing(
         score=score, signals=signals, condition_label=cond_label, needs_work=needs_work, market=market,
         estimate=estimate, price_drop_pct=drop_pct, days_on_market=dom, motivated_text=motivated,
         risks=found_risks, hot=hot, ppm2=ppm2, price_steps=price_steps(price_history or []),
-        listed_before_start=listed_before_start,
+        listed_before_start=listed_before_start, price_suspect=suspect,
     )

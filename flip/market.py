@@ -19,12 +19,27 @@ Historie (od zavedení gone_at) to zpřesňuje:
   * DOMY: když má dům známý pozemek, nejdřív se srovnává s domy s podobným pozemkem
     (0,5–2×), teprve pak se všemi podobně velkými.
 
+Data z 16. 12. 2026 (5 600 inzerátů) ukázala tři chyby srovnání, opravené takto:
+  * NOVOSTAVBY a projekty jsou jiný trh (developer, DPH, často ještě nestojí) a zvedaly
+    medián (byty Olomouc 90 -> 96k/m², Lipník 52 -> 82k/m²) i "cenu po opravě".
+    Do srovnání, ARV ani týdenní tabulky se nepočítají.
+  * STAV: byt k rekonstrukci je typicky o 17 % levnější než medián všech bytů obce
+    (dům o 33 %), takže každý "k opravě" vypadal levně. Inzerát se proto nejdřív
+    srovnává s inzeráty ve STEJNÉM stavu (k opravě s k opravě, hotový s hotovými).
+  * HLADINA OBCE: když je v obci málo podobných a srovnání se rozšíří na okres/kraj,
+    převáží Olomouc a velká města — ARV malé obce z okresu vycházelo v mediánu 1,3×
+    (domy 1,7×, až 6×) vyšší než v obci samé. Ceny z jiných obcí se proto přepočítají
+    na hladinu cílové obce: Kč/m² × hladina cílové obce / hladina obce srovnávaného
+    (hladina = medián Kč/m² všech inzerátů obce; s málo inzeráty se stáhne k hladině
+    vesnic kraje). Srovnávaný inzerát mimo 0,25–4× hladiny své obce je chyba v datech.
+
 ⚠️ Jsou to NABÍDKOVÉ ceny, ne prodejní (ty portály nezveřejňují). Je to vodítko
 "kam se podívat", ne ocenění.
 """
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import statistics
 from dataclasses import dataclass
@@ -32,10 +47,11 @@ from datetime import datetime, timezone
 
 from flip.model import Listing
 from flip.text import condition_from_text
-from flip.towns import okres_of
+from flip.towns import normalize, okres_of
 
 RENOVATED_CONDITIONS = {"Po rekonstrukci", "Novostavba", "Velmi dobrý"}
 NEEDS_RENO_CONDITIONS = {"Před rekonstrukcí", "Špatný", "K demolici"}
+NEW_BUILD_CONDITIONS = {"Novostavba", "Ve výstavbě", "Projekt"}   # jiný trh -> mimo srovnání
 
 AREA_BAND = {"byt": 0.30, "dum": 0.40}
 LAND_BAND = (0.5, 2.0)            # dům s pozemkem 400 m² se srovnává s pozemky 200–800 m²
@@ -47,6 +63,23 @@ FINAL_HAGGLE = 0.05               # i poslední nabídková cena se ještě usml
 SALE_FACTOR_RANGE = (0.75, 1.0)
 # Kč/m² mimo tohle pásmo = chyba v datech (špatně přečtená plocha, cena za měsíc…)
 SANE_PPM2 = (3_000, 200_000)
+LEVEL_MIN_N = 5                   # obec s aspoň tolika inzeráty má vlastní cenovou hladinu
+PROJECT_WORDS = 8                 # stejných prvních 8 slov popisu v obci = jeden projekt / šablona
+LEVEL_PRIOR_N = 3                 # s méně se její pár inzerátů mísí s hladinou vesnic (váha 3 inzerátů)
+OUTLIER_RANGE = (0.25, 4.0)       # srovnatelný mimo 0,25–4× hladiny své obce = chyba (cena v EUR, překlep)
+
+
+def is_new_build(building_condition: str | None) -> bool:
+    return building_condition in NEW_BUILD_CONDITIONS
+
+
+def text_fingerprint(description: str | None) -> str | None:
+    """Prvních PROJECT_WORDS slov popisu (bez čísel). Developer nabízí víc bytů jednoho
+    projektu se stejným textem (prosinec 2026: 9 "zařízených horských apartmánů" po 97k/m²
+    v Lipové-lázních zvedlo hladinu obce z ~31k na 61k/m², 12 nových jednotek v Prostějově)
+    — ve srovnání mají vážit jako jeden inzerát, ne jako deset."""
+    words = re.findall(r"[a-z]+", normalize(description or ""))
+    return " ".join(words[:PROJECT_WORDS]) if len(words) >= PROJECT_WORDS else None
 
 
 def row_condition(building_condition: str | None, description: str | None) -> str | None:
@@ -75,6 +108,8 @@ class Comp:
     okres: str | None              # jen u sledovaných obcí
     weight: float = 1.0            # 1,5 = rychle zmizel (prodaný), 0,5 = dlouho visí (předražený)
     land_m2: float | None = None
+    cond: str | None = None        # "renovated" | "needs_reno" | None (neznámý nebo střední stav)
+    group: str = ""                # inzeráty jednoho projektu (stejný text v obci) = jedna skupina
 
 
 def comp_weight(row: sqlite3.Row, now: datetime) -> float:
@@ -111,22 +146,41 @@ class SaleRatio:
 class MarketData:
     """Srovnatelné pro jeden typ (byt/dům), načtené z DB JEDNOU za běh zdroje.
     Stav (hotové / k opravě) se z popisu čte tady jednou, ne pro každý inzerát znovu.
-    `sales` = zmizelé inzeráty s první a poslední cenou (Store.sale_rows) pro měření slevy."""
+    `sales` = zmizelé inzeráty s první a poslední cenou (Store.sale_rows) pro měření slevy.
+    Novostavby se vynechají; hladina každé obce (`level`) slouží k přepočtu cen z jiných obcí."""
 
     def __init__(self, rows: list[sqlite3.Row], *, now: datetime | None = None,
                  sales: list[sqlite3.Row] | None = None) -> None:
         now = now or datetime.now(timezone.utc)
-        self.comps: list[Comp] = []
-        for r in rows:
-            ppm2 = r["price"] / r["area_m2"]
-            if not (SANE_PPM2[0] <= ppm2 <= SANE_PPM2[1]):
-                continue
-            self.comps.append(Comp(
-                key=(r["source"], r["external_id"]), area_m2=r["area_m2"], ppm2=ppm2,
-                renovated=row_condition(r["building_condition"], r["description"]) == "renovated",
-                town=r["town"], okres=okres_of(r["town"]), weight=comp_weight(r, now),
-                land_m2=r["land_m2"] if "land_m2" in r.keys() else None,
+        usable = [r for r in rows if not is_new_build(r["building_condition"])
+                  and SANE_PPM2[0] <= r["price"] / r["area_m2"] <= SANE_PPM2[1]]
+        groups: dict[str, str] = {}
+        for r in usable:
+            fp = text_fingerprint(r["description"])
+            groups[f'{r["source"]}:{r["external_id"]}'] = f'{r["town"]}|{fp}' if fp else f'{r["source"]}:{r["external_id"]}'
+        sizes: dict[str, int] = {}
+        for g in groups.values():
+            sizes[g] = sizes.get(g, 0) + 1
+        comps: list[Comp] = []
+        for r in usable:
+            cond = row_condition(r["building_condition"], r["description"])
+            group = groups[f'{r["source"]}:{r["external_id"]}']
+            comps.append(Comp(
+                key=(r["source"], r["external_id"]), area_m2=r["area_m2"], ppm2=r["price"] / r["area_m2"],
+                renovated=cond == "renovated", town=r["town"], okres=okres_of(r["town"]),
+                weight=comp_weight(r, now) / sizes[group],
+                land_m2=r["land_m2"] if "land_m2" in r.keys() else None, cond=cond, group=group,
             ))
+        # (klíč, Kč/m², podíl) — projekt s k inzeráty má každý podíl 1/k
+        self._by_town: dict[str | None, list[tuple[tuple[str, str], float, float]]] = {}
+        for c in comps:
+            self._by_town.setdefault(c.town, []).append((c.key, c.ppm2, 1 / sizes[c.group]))
+        self._levels: dict[str | None, float | None] = {}
+        lo, hi = OUTLIER_RANGE
+        self.comps: list[Comp] = [
+            c for c in comps if (lvl := self.level(c.town)) is None or lo <= c.ppm2 / lvl <= hi
+        ]
+
         self.sale_ratios: dict[str | None, SaleRatio] = {}   # okres -> …, None = celý kraj
         by_scope: dict[str | None, list[float]] = {}
         for r in sales or []:
@@ -146,6 +200,29 @@ class MarketData:
     def sale_ratio(self, town: str | None) -> SaleRatio | None:
         return self.sale_ratios.get(okres_of(town)) or self.sale_ratios.get(None)
 
+    def level(self, town: str | None, exclude: set[tuple[str, str]] | None = None) -> float | None:
+        """Typická cena za m² v obci = medián všech jejích inzerátů tohoto typu.
+        town=None = obce mimo sledované (vesnice kraje). Obec s méně než LEVEL_MIN_N
+        inzeráty: jejich medián se smíchá s hladinou vesnic (váha LEVEL_PRIOR_N inzerátů).
+        `exclude` = inzeráty, které se nepočítají (posuzovaná nemovitost sama). None = nevíme."""
+        members = self._by_town.get(town, [])
+        if exclude and any(k in exclude for k, _, _ in members):
+            return self._level_of(town, [(p, w) for k, p, w in members if k not in exclude])
+        if town not in self._levels:
+            self._levels[town] = self._level_of(town, [(p, w) for _, p, w in members])
+        return self._levels[town]
+
+    def _level_of(self, town: str | None, values: list[tuple[float, float]]) -> float | None:
+        n = sum(w for _, w in values)           # projekt s 10 apartmány = 1 inzerát
+        if n >= LEVEL_MIN_N:
+            return weighted_median(values)
+        village = self.level(None) if town is not None else None
+        if village is None:
+            return None
+        if not values:
+            return village
+        return (weighted_median(values) * n + village * LEVEL_PRIOR_N) / (n + LEVEL_PRIOR_N)
+
 
 @dataclass
 class MarketView:
@@ -157,6 +234,9 @@ class MarketView:
     arv_scope: str | None = None
     land_matched: bool = False        # dům: srovnáno s domy s podobným pozemkem
     sale: SaleRatio | None = None     # změřená sleva v okolí (None = pevný SALE_FACTOR)
+    basis: str | None = None          # "needs_reno"/"renovated" = srovnáno jen se stejným stavem; None = se všemi
+    adjusted: bool = False            # medián obsahuje ceny z jiných obcí přepočtené na hladinu této obce
+    arv_adjusted: bool = False        # totéž pro ARV
 
 
 def weighted_median(values: list[tuple[float, float]]) -> float:
@@ -173,14 +253,13 @@ def weighted_median(values: list[tuple[float, float]]) -> float:
     return items[-1][0]
 
 
-Pool = list[tuple[float, float]]      # [(Kč/m², váha)]
-
-
-def _pick(values_by_scope: list[tuple[str, Pool, bool]], min_comps: int) -> tuple[float | None, int, str | None, bool]:
-    for scope, values, land in values_by_scope:
-        if len(values) >= min_comps:
-            return weighted_median(values), len(values), scope, land
-    return None, 0, None, False
+@dataclass(slots=True)
+class _Pool:
+    scope: str
+    values: list[tuple[float, float]]     # [(Kč/m² po přepočtu na hladinu obce, váha)]
+    land: bool                            # jen domy s podobným pozemkem
+    adjusted: bool                        # obsahuje přepočtené ceny z jiných obcí
+    n: int                                # kolik různých inzerátů (projekt = jeden)
 
 
 def analyze(
@@ -190,7 +269,11 @@ def analyze(
     min_comps: int,
     cluster: set[tuple[str, str]] | None = None,
 ) -> MarketView:
-    """Medián a ARV pro jeden inzerát. `cluster` = klíče téže nemovitosti (sebe nesrovnávat se sebou)."""
+    """Medián a ARV pro jeden inzerát. `cluster` = klíče téže nemovitosti (sebe nesrovnávat se sebou).
+
+    Medián: nejdřív inzeráty ve stejném stavu (k opravě / hotové), v obci -> okrese -> kraji;
+    když ani tak není MIN_COMPS, všechny podobně velké. ARV: hotové, obec -> okres -> kraj.
+    Ceny z jiných obcí se přepočtou na hladinu obce inzerátu."""
     view = MarketView()
     if not lst.area_m2:
         return view
@@ -201,24 +284,53 @@ def analyze(
 
     okres = okres_of(lst.town)
     land = lst.land_m2 if lst.kind == "dum" else None
+    own_level = market.level(lst.town, exclude=cluster) if lst.town else None
 
     def land_ok(c: Comp) -> bool:
         return bool(land and c.land_m2) and LAND_BAND[0] <= c.land_m2 / land <= LAND_BAND[1]
 
-    def scopes(comps: list[Comp]) -> list[tuple[str, Pool, bool]]:
-        out: list[tuple[str, Pool, bool]] = []
+    def scaled(c: Comp) -> float | None:
+        """Kč/m² z jiné obce přepočtené na hladinu obce inzerátu (None = beze změny)."""
+        if c.town == lst.town or own_level is None:
+            return None
+        other = market.level(c.town)
+        return c.ppm2 * own_level / other if other else None
+
+    def pool(scope: str, members: list[Comp], land_only: bool) -> _Pool:
+        values, adjusted = [], False
+        for c in members:
+            v = scaled(c)
+            adjusted |= v is not None
+            values.append((c.ppm2 if v is None else v, c.weight))
+        return _Pool(scope, values, land_only, adjusted, len({c.group for c in members}))
+
+    def scopes(comps: list[Comp]) -> list[_Pool]:
+        out: list[_Pool] = []
         for scope, members in (
             ("town", [c for c in comps if lst.town and c.town == lst.town]),
             ("okres", [c for c in comps if okres and c.okres == okres]),
             ("region", comps),
         ):
             if land:      # nejdřív domy s podobným pozemkem, pak všechny podobně velké
-                out.append((scope, [(c.ppm2, c.weight) for c in members if land_ok(c)], True))
-            out.append((scope, [(c.ppm2, c.weight) for c in members], False))
+                out.append(pool(scope, [c for c in members if land_ok(c)], True))
+            out.append(pool(scope, members, False))
         return out
 
-    view.median_ppm2, view.comps_n, view.scope, view.land_matched = _pick(scopes(similar), min_comps)
-    view.arv_ppm2, view.arv_n, view.arv_scope, _ = _pick(scopes([c for c in similar if c.renovated]), min_comps)
+    cond = row_condition(lst.building_condition, lst.description)
+    candidates: list[tuple[_Pool, str | None]] = []
+    if cond is not None:
+        candidates += [(p, cond) for p in scopes([c for c in similar if c.cond == cond])]
+    candidates += [(p, None) for p in scopes(similar)]
+    for p, basis in candidates:
+        if p.n >= min_comps:
+            view.median_ppm2, view.comps_n, view.scope = weighted_median(p.values), p.n, p.scope
+            view.land_matched, view.adjusted, view.basis = p.land, p.adjusted, basis
+            break
+    for p in scopes([c for c in similar if c.cond == "renovated"]):
+        if p.n >= min_comps:
+            view.arv_ppm2, view.arv_n, view.arv_scope = weighted_median(p.values), p.n, p.scope
+            view.arv_adjusted = p.adjusted
+            break
     view.sale = market.sale_ratio(lst.town)
     return view
 
@@ -244,11 +356,11 @@ class TownAverage:
 
 
 def town_averages(rows: list[sqlite3.Row], *, min_n: int = 3) -> list[TownAverage]:
-    """Typická cena za m² v každé sledované obci (medián), zvlášť byty a domy.
+    """Typická cena za m² v každé sledované obci (medián), zvlášť byty a domy, bez novostaveb.
     Rozdíl "hotové" vs "k rekonstrukci" je hrubý odhad prostoru pro flip."""
     groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for r in rows:
-        if r["town"] and r["price"] and r["area_m2"]:
+        if r["town"] and r["price"] and r["area_m2"] and not is_new_build(r["building_condition"]):
             ppm2 = r["price"] / r["area_m2"]
             if SANE_PPM2[0] <= ppm2 <= SANE_PPM2[1]:
                 groups.setdefault((r["town"], r["kind"]), []).append(r)

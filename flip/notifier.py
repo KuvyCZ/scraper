@@ -124,10 +124,11 @@ def _body(lst: Listing, res: ScoreResult) -> list[str]:
     if res.ppm2:
         price += f" · {czk(res.ppm2)}/m²"
         if res.vs_median_pct is not None:
-            where = scope_label(res.market.scope, lst.town)
-            land = " with similar land" if res.market.land_matched else ""
-            price += f" ({res.vs_median_pct:+.0f} % vs median, {res.market.comps_n} similar{land} in {where})"
+            price += f" ({res.vs_median_pct:+.0f} % vs median, {comparison_text(lst, res)})"
     lines.append(price)
+    if res.price_suspect:
+        lines.append("⚠️ price is suspiciously low for its size (a share, auction, euro price or typo?). "
+                     "Check the listing; no flip estimate or 🔥 for this one.")
 
     if res.condition_label:
         lines.append(f"🔨 {e(res.condition_label)}")
@@ -142,6 +143,8 @@ def _body(lst: Listing, res: ScoreResult) -> list[str]:
             f" · costs ~{money_short(est.holding_cost)} → {verdict} <b>{czk_short(est.margin)} ({est.margin_pct:+.0f} %)</b>"
         )
         where = scope_label(res.market.arv_scope, lst.town)
+        if res.market.arv_adjusted:
+            where += f", scaled to {e(lst.town)} prices"
         sale = res.market.sale
         haggle = (f"sale price assumes asking prices fall {sale.drop_pct:.0f} % before selling, as {sale.n} gone "
                   f"listings did{' in this okres' if sale.scope == 'okres' else ''}, plus 5 % haggling"
@@ -185,6 +188,15 @@ def _body(lst: Listing, res: ScoreResult) -> list[str]:
         src += f" · also on {others}"
     lines.append(f"🔗 {src}")
     return lines
+
+
+def comparison_text(lst: Listing, res: ScoreResult) -> str:
+    """'9 similar to-renovate in okres Šumperk, other towns scaled to Zábřeh prices'."""
+    m = res.market
+    what = {"needs_reno": " to-renovate", "renovated": " renovated"}.get(m.basis or "", "")
+    land = " with similar land" if m.land_matched else ""
+    scaled = f", other towns scaled to {e(lst.town)} prices" if m.adjusted else ""
+    return f"{m.comps_n} similar{what}{land} in {scope_label(m.scope, lst.town)}{scaled}"
 
 
 def code_tag(code: int | None) -> str:
@@ -254,6 +266,32 @@ def format_summary_line(lst: Listing, res: ScoreResult) -> str:
     if res.estimate:
         bits.append(f"flip {czk_short(res.estimate.margin)}")
     return f"{icon} {' · '.join(bits)}{code_tag(lst.code)} — {link(lst.url, 'open')}"
+
+
+def format_price_shown(lst: Listing, res: ScoreResult) -> str:
+    """💰 zpráva o nemovitosti šla bez ceny ("na dotaz", nebo ji Realingo ještě skrýval) a cena je teď známá."""
+    icon = "🔥💰" if res.hot else "💰"
+    head = f"{icon} <b>Price now shown: {czk(lst.price)}</b> (you got this one without a price)"
+    return "\n".join([head, header_title(lst, res), *_body(lst, res)])
+
+
+def format_catch_up(items: list[tuple[Listing, ScoreResult]], hidden: int, top_n: int) -> str:
+    """🔄 jednorázové shrnutí po aktualizaci: inzeráty, které teď splňují podmínky a ještě nepřišly.
+    `hidden` = kolik z nich bylo dřív omylem schovaných jako kopie jiné nemovitosti."""
+    ranked = sorted(items, key=lambda x: (x[1].hot, x[1].score or 0), reverse=True)[:top_n]
+    lines = [f"🔄 <b>After the update: {len(items)} listing{'s' if len(items) != 1 else ''} you weren't sent before</b>"]
+    if hidden:
+        lines.append(f"{hidden} were hidden by mistake as copies of another listing: same size and similar price, "
+                     "but a different description and street, so really a different place.")
+    if len(items) > hidden:
+        lines.append(f"{len(items) - hidden} now qualify because prices are compared more fairly (with places in "
+                     "the same condition, without new builds).")
+    lines.append("From now on they're tracked like any other.")
+    lines.append(f"\n<b>Top {len(ranked)}:</b>")
+    lines += [format_summary_line(lst, res) for lst, res in ranked]
+    if len(items) > len(ranked):
+        lines.append("\n/best and /latest show the rest.")
+    return "\n".join(lines)
 
 
 class Notifier:

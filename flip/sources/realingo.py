@@ -15,6 +15,9 @@ doplnit v selectors/realingo.json bez zásahu do kódu.
 Prochází všechny okresy kraje (cfg.realingo_districts). Vrací jen inzeráty ze
 sledovaných obcí (data o trhu z kraje dodává Sreality —
 tady by se bez detailu a deduplikace jen zdvojovala).
+
+Adresa bývá "788 25, Šumperk" i u vesnic (788 25 = Branná): když v ní je PSČ,
+rozhoduje PŘESNÉ PSČ ze seznamu obcí (stejně jako u Bazoše), ne název.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ from flip.config import FlipConfig
 from flip.http import RateLimiter, RobotsChecker, polite_get
 from flip.model import FetchResult, Listing, utc_now_iso
 from flip.text import EXCLUDED_HOUSE_SUBTYPES, house_subtype_from_text, parse_layout
-from flip.towns import match_town
+from flip.towns import DEFAULT_PSC, match_town, match_town_by_psc, normalize_psc
 
 log = logging.getLogger("flip.sources.realingo")
 
@@ -98,9 +101,16 @@ def normalize_item(item: dict[str, Any], selectors: dict[str, Any]) -> Listing |
     return Listing(
         source=name, external_id=str(item["id"]), url=selectors["base_url"] + item["url"], kind=kind,
         subtype=subtype, price=(item.get("price") or {}).get("total"), area_m2=area.get("main"),
-        land_m2=float(land) if land else None, town=match_town(address), locality=address,
+        land_m2=float(land) if land else None, town=town_of_address(address), locality=address,
         scraped_at=utc_now_iso(),
     )
+
+
+def town_of_address(address: str | None) -> str | None:
+    """Sledovaná obec: podle přesného PSČ, když ho adresa má; jinak podle názvu."""
+    if normalize_psc(address):
+        return match_town_by_psc(address, DEFAULT_PSC)
+    return match_town(address)
 
 
 def build_list_url(selectors: dict[str, Any], district: str, page: int) -> str:

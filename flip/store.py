@@ -20,6 +20,7 @@ Tabulky:
                  oznámenou cenu kvůli upozornění na zlevnění.
   source_health  selhání zdroje v kuse (jedno varování, ne každý běh) + jestli už
                  proběhl první (baseline) běh.
+  meta           jednorázové opravy dat (_fixups) a jejich čas; nezávislé na PRAGMA user_version.
 """
 
 from __future__ import annotations
@@ -30,8 +31,10 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
+from flip.dedup import TEXT_DIFFERENT, street_stems, text_similarity
 from flip.model import Listing, price_steps
-from flip.sanity import FLAT_AREA_RANGE, HOUSE_AREA_MAX, MIN_LAND_M2, MIN_SALE_PRICE, RENTAL_PRICE_MAX
+from flip.sanity import (FLAT_AREA_RANGE, HOUSE_AREA_MAX, MIN_LAND_M2, MIN_SALE_PRICE, RENTAL_PRICE_MAX,
+                         bogus_price_reason, is_placeholder_price)
 from flip.text import looks_like_rental
 from flip.towns import _PSC_RE, DEFAULT_PSC, match_town, match_town_by_psc, normalize_psc, okres_of, psc_fits_town
 
@@ -41,6 +44,7 @@ GONE_AFTER_HOURS = 48            # chybí aspoň tak dlouho -> zmizel (ne jen v�
 GONE_MAX_SHARE = 0.30            # víc než 30 % nabídky naráz = chyba webu, ne vlna prodejů
 DETAIL_REFRESH_DAYS = 14         # detail inzerátu ve sledované obci znovu po 2 týdnech
 DETAIL_REFRESH_PER_RUN = 30      # max znovu-čtených detailů na běh zdroje (běh zůstane krátký)
+DETAIL_REFRESH_SEEN_DAYS = 3     # jen inzeráty, které zdroj nedávno ukázal (jinak se detail nepřečte nikdy)
 
 log = logging.getLogger("flip.store")
 
@@ -119,6 +123,12 @@ CREATE TABLE IF NOT EXISTS town_stats (
 CREATE INDEX IF NOT EXISTS ix_listings_market ON listings (kind, last_seen);
 CREATE INDEX IF NOT EXISTS ix_listings_town ON listings (town, kind);
 CREATE INDEX IF NOT EXISTS ix_price_history ON price_history (source, external_id, seen_at);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_listings_dup ON listings (dup_of);
 """
 
 
@@ -144,6 +154,7 @@ class Store:
         self._migrate()
         self.conn.commit()
         self._now: datetime | None = None
+        self._fixups()
 
     def _migrate(self) -> None:
         """Jednorázové opravy starých dat (verze v PRAGMA user_version)."""
@@ -308,14 +319,19 @@ class Store:
 
     def refresh_ids(self, source: str, days: int = DETAIL_REFRESH_DAYS,
                     limit: int = DETAIL_REFRESH_PER_RUN) -> set[str]:
-        """Inzeráty ve sledovaných obcích, pořád online, s detailem starším než N dní
-        (nejstarší první) — jejich popis a stav se přečtou znovu."""
+        """Inzeráty ve sledovaných obcích, které zdroj nedávno ukázal, s detailem starším než
+        N dní — jejich popis a stav se přečtou znovu. Nejdřív ty, jejichž detail se ještě
+        nepodařilo přečíst vůbec (Realingo: 386 inzerátů bez popisu v prosinci 2026), pak
+        nejstarší. Dřív frontu ucpaly inzeráty, které už zdroj neukazuje (Realingo kvůli
+        stropu stránek nepozná, že zmizely) — jejich detail se nepřečte, a tak tam visely navždy."""
         cutoff = iso(self.now() - timedelta(days=days))
+        seen = iso(self.now() - timedelta(days=DETAIL_REFRESH_SEEN_DAYS))
         rows = self.conn.execute(
             """SELECT external_id FROM listings
-               WHERE source = ? AND town IS NOT NULL AND gone_at IS NULL
+               WHERE source = ? AND town IS NOT NULL AND gone_at IS NULL AND last_seen >= ?
                  AND (detail_fetched_at IS NULL OR detail_fetched_at < ?)
-               ORDER BY COALESCE(detail_fetched_at, first_seen) LIMIT ?""", (source, cutoff, limit)).fetchall()
+               ORDER BY detail_fetched_at IS NOT NULL, COALESCE(detail_fetched_at, first_seen) LIMIT ?""",
+            (source, seen, cutoff, limit)).fetchall()
         return {r["external_id"] for r in rows}
 
     def upsert(self, lst: Listing, *, seen_at_start: bool = False) -> tuple[sqlite3.Row | None, bool]:
@@ -643,3 +659,200 @@ class Store:
             params += srcs
         sql += " GROUP BY town, kind"
         return {(r["town"], r["kind"]): r["n"] for r in self.conn.execute(sql, params).fetchall()}
+
+    # ------------------------------------------------------------------ #
+    # Shluky: stejná nemovitost na víc webech                            #
+    # ------------------------------------------------------------------ #
+
+    def _move_cluster_rows(self, old: str, new: str) -> None:
+        """Zpráva (notified) a oblíbená patří shluku: klíč old -> new. Když už new má vlastní
+        řádek, platí ten (u oblíbené se převezme poznámka)."""
+        if self.notified(new) is not None:
+            self.conn.execute("DELETE FROM notified WHERE cluster_key = ?", (old,))
+        else:
+            self.conn.execute("UPDATE notified SET cluster_key = ? WHERE cluster_key = ?", (new, old))
+        if self.is_favorite(new):
+            self.conn.execute(
+                """UPDATE favorites SET note = COALESCE(note, (SELECT note FROM favorites WHERE cluster_key = ?))
+                   WHERE cluster_key = ?""", (old, new))
+            self.conn.execute("DELETE FROM favorites WHERE cluster_key = ?", (old,))
+        else:
+            self.conn.execute("UPDATE favorites SET cluster_key = ? WHERE cluster_key = ?", (new, old))
+
+    def merge_cluster(self, member: str, canonical: str) -> None:
+        """Nemovitost `member` (i se svými kopiemi z dalších webů) je ve skutečnosti `canonical`."""
+        if member == canonical:
+            return
+        source, _, external_id = member.partition(":")
+        self.conn.execute("UPDATE listings SET dup_of = ? WHERE dup_of = ?", (canonical, member))
+        self.conn.execute("UPDATE listings SET dup_of = ? WHERE source = ? AND external_id = ?",
+                          (canonical, source, external_id))
+        self._move_cluster_rows(member, canonical)
+        self.conn.commit()
+
+    def reroot_cluster(self, old: str, new: str, *, keep_old: bool = True) -> None:
+        """Shluk dostane nový kanonický inzerát `new` (svého člena). keep_old=True: starý zůstane
+        ve shluku (jen zmizel z webu), oba si vymění krátké číslo, takže nemovitost má dál
+        stejné #číslo, a zpráva i oblíbená jdou s ní. keep_old=False: starý do shluku nepatří
+        (jiná obec) a odchází i se svou zprávou a oblíbenou — zbytek shluku je jiná nemovitost."""
+        if old == new:
+            return
+        old_src, _, old_id = old.partition(":")
+        new_src, _, new_id = new.partition(":")
+        self.conn.execute("UPDATE listings SET dup_of = ? WHERE dup_of = ?", (new, old))
+        self.conn.execute("UPDATE listings SET dup_of = NULL WHERE source = ? AND external_id = ?", (new_src, new_id))
+        self.conn.execute("UPDATE listings SET dup_of = ? WHERE source = ? AND external_id = ?",
+                          (new if keep_old else None, old_src, old_id))
+        if keep_old:
+            old_code, new_code = self.code_of(old), self.code_of(new)
+            if old_code is not None and new_code is not None:
+                for code, src, eid in ((None, old_src, old_id), (old_code, new_src, new_id),
+                                       (new_code, old_src, old_id)):
+                    self.conn.execute("UPDATE listings SET code = ? WHERE source = ? AND external_id = ?",
+                                      (code, src, eid))
+            self._move_cluster_rows(old, new)
+        self.conn.commit()
+
+    def reroot_offline_clusters(self) -> int:
+        """Hlavní (kanonický) inzerát nemovitosti zmizel, nebo ho jeho web 48 h neukázal (Bazoš
+        čte jen nejnovější stránky, Realingo má strop stránek), ale kopie na jiném webu je pořád
+        online -> hlavním se stane ta kopie (číslo #, zpráva i oblíbená jdou s ní). Jinak by
+        nemovitost /best, /latest ani /expensive neukázaly: 16. 12. 2026 takhle chybělo 97
+        nemovitostí. Vrací, kolik shluků se přepojilo."""
+        cutoff = iso(self.now() - timedelta(hours=GONE_AFTER_HOURS))
+        rows = self.conn.execute(
+            """SELECT k.source || ':' || k.external_id AS old,
+                      (SELECT l.source || ':' || l.external_id FROM listings l
+                        WHERE l.dup_of = k.source || ':' || k.external_id AND l.gone_at IS NULL AND l.last_seen >= ?
+                        ORDER BY l.last_seen DESC LIMIT 1) AS new
+               FROM listings k WHERE k.dup_of IS NULL AND (k.gone_at IS NOT NULL OR k.last_seen < ?)""",
+            (cutoff, cutoff)).fetchall()
+        moved = [(r["old"], r["new"]) for r in rows if r["new"]]
+        for old, new in moved:
+            self.reroot_cluster(old, new)
+        if moved:
+            log.info("%d nemovitostí teď vede inzerát z jiného webu, který je pořád online", len(moved))
+        return len(moved)
+
+    # ------------------------------------------------------------------ #
+    # Jednorázové opravy dat (tabulka meta)                              #
+    # ------------------------------------------------------------------ #
+
+    def meta_get(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def meta_set(self, key: str, value: str | None) -> None:
+        if value is None:
+            self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        else:
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+        self.conn.commit()
+
+    def _fixups(self) -> None:
+        """Opravy uložených dat po analýze z 16. 12. 2026 (5 600 inzerátů), každá jen jednou.
+        Evidují se v tabulce meta, ne v PRAGMA user_version (to patří změnám schématu)."""
+        done = {r["key"] for r in self.conn.execute("SELECT key FROM meta")}
+        for name, fix in (("fix:psc-exact", self._fix_psc_exact), ("fix:bogus-prices", self._fix_bogus_prices),
+                          ("fix:dedup-text", self._fix_dedup_text), ("fix:reroot-offline", self.reroot_offline_clusters),
+                          ("fix:price-shown", self._fix_price_shown), ("fix:report-basis", self._fix_report_basis),
+                          ("fix:catch-up", self._fix_catch_up)):
+            if name not in done:
+                fix()
+                self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (name, iso(self.now())))
+                self.conn.commit()
+
+    def _fix_psc_exact(self) -> None:
+        """Bazoš a Realingo: obec jen podle PŘESNÉHO PSČ. Dřív stačily první 3 číslice, a tak se
+        ~140 inzerátů z vesnic (Šumvald 783 85, Tršice 783 57, Branná 788 25…) počítalo jako
+        Olomouc, Šumperk apod. — cena vesnice proti cenám města = falešné 🔥."""
+        rows = self.conn.execute(
+            """SELECT source, external_id, town, locality, dup_of FROM listings
+               WHERE source IN ('bazos', 'realingo') AND town IS NOT NULL""").fetchall()
+        unhidden = []
+        for r in rows:
+            psc = normalize_psc(r["locality"])
+            town = DEFAULT_PSC.get(psc) if psc else r["town"]
+            if town == r["town"]:
+                continue
+            self.conn.execute("UPDATE listings SET town = ?, dup_of = NULL WHERE source = ? AND external_id = ?",
+                              (town, r["source"], r["external_id"]))
+            key = cluster_key(r["source"], r["external_id"])
+            if not r["dup_of"]:
+                # byl kanonický: zbytek shluku (jiné weby v původní obci) je jiná nemovitost,
+                # schovaná pod vesnickou -> povede ho jiný člen a přijde ve shrnutí po aktualizaci
+                member = self.conn.execute("SELECT source, external_id FROM listings WHERE dup_of = ? "
+                                           "ORDER BY first_seen LIMIT 1", (key,)).fetchone()
+                if member is not None:
+                    new = cluster_key(member["source"], member["external_id"])
+                    self.reroot_cluster(key, new, keep_old=False)
+                    unhidden.append(new)
+        self._add_unhidden(unhidden)
+
+    def _fix_bogus_prices(self) -> None:
+        """Vymyšlené ceny (13 987 654 Kč) a ceny v eurech -> "cena na dotaz", i v historii cen."""
+        rows = self.conn.execute(
+            "SELECT source, external_id, price, description FROM listings WHERE price IS NOT NULL").fetchall()
+        for r in rows:
+            if bogus_price_reason(r["price"], r["description"]):
+                self.conn.execute("UPDATE listings SET price = NULL WHERE source = ? AND external_id = ?",
+                                  (r["source"], r["external_id"]))
+                self.conn.execute("DELETE FROM price_history WHERE source = ? AND external_id = ? AND price = ?",
+                                  (r["source"], r["external_id"], r["price"]))
+        for r in self.conn.execute("SELECT DISTINCT price FROM price_history WHERE price IS NOT NULL").fetchall():
+            if is_placeholder_price(r["price"]):
+                self.conn.execute("DELETE FROM price_history WHERE price = ?", (r["price"],))
+
+    def _fix_dedup_text(self) -> None:
+        """Rozpojí "duplicity", které zjevně nejsou stejná nemovitost: úplně jiný popis a žádná
+        společná ulice (v prosinci 2026 218 z 1 318 spojení, hlavně Olomouc, Šumperk, Prostějov).
+        Odpojené inzeráty pošle pipeline jedním shrnutím (_fix_catch_up), ne desítkami zpráv;
+        meta 'unhidden' = jejich klíče (shrnutí je spočítá zvlášť)."""
+        rows = self.conn.execute("SELECT * FROM listings WHERE dup_of IS NOT NULL").fetchall()
+        unhidden = []
+        for r in rows:
+            source, _, external_id = r["dup_of"].partition(":")
+            canon = self.get(source, external_id)
+            if canon is None:
+                continue
+            sim = text_similarity(r["description"], canon["description"])
+            if sim is None or sim >= TEXT_DIFFERENT:
+                continue
+            if street_stems(r["locality"], r["description"]) & street_stems(canon["locality"], canon["description"]):
+                continue
+            self.conn.execute("UPDATE listings SET dup_of = NULL WHERE source = ? AND external_id = ?",
+                              (r["source"], r["external_id"]))
+            unhidden.append(cluster_key(r["source"], r["external_id"]))
+        if unhidden:
+            log.info("Rozpojeno %d falešných duplicit (jiný popis i ulice)", len(unhidden))
+        self._add_unhidden(unhidden)
+
+    def _add_unhidden(self, keys: list[str]) -> None:
+        """meta 'unhidden' = nemovitosti, které byly omylem schované jako kopie jiné; shrnutí
+        po aktualizaci je spočítá zvlášť ("N were hidden by mistake")."""
+        if keys:
+            known = set(json.loads(self.meta_get("unhidden") or "[]"))
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('unhidden', ?)",
+                              (json.dumps(sorted(known | set(keys))),))
+
+    def _fix_price_shown(self) -> None:
+        """Zprávy poslané bez ceny: dnešní cena se zapíše jako oznámená. Jinak by po nasazení
+        naráz přišly stovky "💰 cena je teď známá" za inzeráty z října."""
+        for r in self.conn.execute("SELECT cluster_key FROM notified WHERE last_notified_price IS NULL").fetchall():
+            prices = [m["price"] for m in self.cluster_members(r["cluster_key"]) if m["price"]]
+            if prices:
+                self.conn.execute("UPDATE notified SET last_notified_price = ? WHERE cluster_key = ?",
+                                  (min(prices), r["cluster_key"]))
+
+    def _fix_catch_up(self) -> None:
+        """Po opravách výš splní podmínky pro zprávu inzeráty, které dosud nepřišly (odpojené
+        falešné duplicity, dražší domy levné proti domům ve stejném stavu…). Pipeline je pošle
+        jedním shrnutím 🔄 místo desítek zpráv naráz. Nová instalace (prázdná DB) nic nečeká."""
+        if self.conn.execute("SELECT 1 FROM notified LIMIT 1").fetchone():
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('catch_up', ?)", (iso(self.now()),))
+
+    def _fix_report_basis(self) -> None:
+        """Týdenní tabulka od teď počítá bez novostaveb -> starší týdny nejsou srovnatelné."""
+        row = self.conn.execute("SELECT MAX(taken_at) AS t FROM town_stats").fetchone()
+        if row and row["t"]:
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('report_basis_after', ?)", (row["t"],))

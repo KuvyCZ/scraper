@@ -4,7 +4,7 @@ Tlačítko pošle Telegramu callback `sim:{source}:{external_id}`. Mezi běhy zd
 (místo prostého spánku) se long-pollingem `getUpdates` čeká na taková klepnutí
 a bot odpoví zprávou se srovnatelnými inzeráty: stejná obec, stejný typ, podobná
 plocha (±30 % bytu, ±40 % domu), viděné v posledních MARKET_WINDOW_DAYS dnech.
-Když je jich v obci málo, vezme sledované obce téhož okresu.
+Když je jich v obci málo, vezme sledované obce téhož okresu. Novostavby ne (jiný trh).
 
 Odpovídá jen v nastaveném TELEGRAM_CHAT_ID — cizí klepnutí ignoruje.
 
@@ -24,7 +24,7 @@ from datetime import timedelta
 from typing import Any, Callable
 
 from flip.config import FlipConfig
-from flip.market import AREA_BAND, SANE_PPM2, row_condition
+from flip.market import AREA_BAND, SANE_PPM2, is_new_build, row_condition
 from flip.notifier import SIMILAR_PREFIX, Notifier, czk, e, link, short_date
 from flip.sources import DISPLAY_NAMES
 from flip.store import Store, iso
@@ -56,6 +56,7 @@ def similar_listings(store: Store, row: sqlite3.Row, window_days: int,
         )
         if f'{r["source"]}:{r["external_id"]}' != own_cluster
         and SANE_PPM2[0] <= r["price"] / r["area_m2"] <= SANE_PPM2[1]
+        and not is_new_build(r["building_condition"])          # novostavby = jiný trh
         and (keep is None or keep(r))
     ]
     in_town = [r for r in candidates if r["town"] == row["town"]]

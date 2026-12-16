@@ -232,7 +232,20 @@ class RefreshTests(Base):
         self.store.upsert(make(eid="out", town=None))
         self.assertEqual(self.store.refresh_ids("sreality"), set())
         self.at(days=15)
+        self.store.upsert(make(eid="a"))                              # zdroj ho pořád ukazuje
         self.assertEqual(self.store.refresh_ids("sreality"), {"a"})
+
+    def test_refresh_skips_listings_the_source_no_longer_shows_and_reads_missing_details_first(self):
+        # prosinec 2026: frontu ucpaly inzeráty, které Realingo už neukazuje -> detail se nepřečetl nikdy
+        old = make(eid="old", description="pěkný byt")
+        old.detail_fetched = True
+        self.store.upsert(old)
+        self.store.upsert(make(eid="gone_quiet"))                     # bez detailu, pak už neviděn
+        self.at(days=15)
+        self.store.upsert(make(eid="old"))
+        self.store.upsert(make(eid="new"))                            # detail se nepovedl přečíst
+        self.assertEqual(self.store.refresh_ids("sreality"), {"old", "new"})
+        self.assertEqual(self.store.refresh_ids("sreality", limit=1), {"new"})
 
     def test_sreality_refresh_uses_spare_detail_budget_and_is_never_deferred(self):
         flats = [{"hash_id": i, "price_czk": 1, "category_main_cb": {"value": 1},
