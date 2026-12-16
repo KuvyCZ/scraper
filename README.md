@@ -69,8 +69,9 @@ Example:
 - **Comparison area:** the listing's **own town** first (Olomouc and a village have very different
   prices). If there are fewer than 5 similar listings there, it widens to the watched towns of the
   same okres, then to the whole kraj. Sreality stores the whole kraj for exactly this reason.
-  Listings from other towns are **scaled to this town's price level** (Olomouc flats cost about
-  4× Moravský Beroun ones), so a small town no longer looks like a bargain next to city prices.
+  Listings from other towns are **scaled to this town's price level** (per m², Olomouc flats cost
+  about 2.5× Moravský Beroun ones, houses about 3.5×), so a small town no longer looks like a bargain
+  next to city prices.
 - **Left out of every comparison:** new builds and developer projects (other prices: VAT, finish),
   and prices far from their town's level (typos). A project selling 10 apartments counts as one listing.
 - **`python main.py towns`** prints each town's typical price per m² (flats and houses), plus
