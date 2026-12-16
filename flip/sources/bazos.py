@@ -5,9 +5,13 @@ robots.txt DISALLOWuje `hledat=`, `hlokalita=`, `humkreis`, `order=`, `cenaod=`,
 filtrování. Proto se prochází prostá celostátní kategorie se stránkováním cestou
 (`/prodam/byt/20/`), a obec i cena se filtrují až u nás.
 
-Obec se určuje podle PSČ (`cfg.bazos_psc`), ne podle názvu: Bazoš u inzerátu
-občas ukáže "Šumperk" s PSČ jiné obce. Název se použije, jen když PSČ chybí, nebo
-když PSČ v seznamu není, ale sedí prvními 3 číslicemi (velká města mají víc PSČ).
+Obec se určuje podle PŘESNÉHO PSČ (`cfg.bazos_psc`), ne podle názvu: Bazoš u
+inzerátu ukazuje název okresního města ("Šumperk", "Olomouc") i u vesnic s jiným PSČ.
+Název se použije, jen když PSČ chybí. Dřív stačilo, když PSČ sedělo na obec z názvu
+prvními 3 číslicemi — v prosinci 2026 tak ale prošlo ~140 inzerátů z vesnic (Šumvald
+783 85 jako Olomouc, Tršice 783 57, Písečná 790 82 jako Jeseník…) a jen ~25 skutečných;
+jejich PSČ (783 01 Olomouc, 796 03 a 798 11 Prostějov…) jsou teď přímo v towns.py.
+PSČ, která vypadají jako sledovaná obec, ale v seznamu nejsou, se vypíšou do logu.
 
 Popisy jsou volný text -> plocha/dispozice/pozemek se čtou regexem. Když něco
 chybí, inzerát STEJNĚ projde (parse_confidence="low"), jen se to ve zprávě
@@ -24,6 +28,7 @@ import html
 import json
 import logging
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +38,7 @@ from flip.config import FlipConfig
 from flip.http import RateLimiter, RobotsChecker, polite_get
 from flip.model import FetchResult, Listing, utc_now_iso
 from flip.text import EXCLUDED_HOUSE_SUBTYPES, house_subtype_from_text, parse_area, parse_land, parse_layout, parse_price
-from flip.towns import DEFAULT_PSC, match_town, match_town_by_psc, psc_fits_town
+from flip.towns import DEFAULT_PSC, match_town, match_town_by_psc, normalize_psc
 
 log = logging.getLogger("flip.sources.bazos")
 
@@ -74,13 +79,9 @@ def parse_page(html_text: str, selectors: dict[str, Any]) -> list[dict[str, str]
 
 
 def town_for(item: dict[str, str], psc_map: dict[str, str]) -> str | None:
-    """Sledovaná obec podle PSČ; jinak podle názvu, pokud mu PSČ aspoň zhruba odpovídá."""
+    """Sledovaná obec podle přesného PSČ; bez PSČ podle názvu."""
     if item.get("psc"):
-        town = match_town_by_psc(item["psc"], psc_map)
-        if town:
-            return town
-        named = match_town(item["location_text"])
-        return named if psc_fits_town(item["psc"], named) else None
+        return match_town_by_psc(item["psc"], psc_map)
     return match_town(item["location_text"])
 
 
@@ -116,6 +117,7 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
     out: list[Listing] = []
     raw_count = 0
     no_psc = 0
+    unknown_psc: Counter[str] = Counter()      # "PSČ (název)" — vypadá jako sledovaná obec, PSČ ale chybí v seznamu
 
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
         for category in selectors["categories"]:
@@ -137,6 +139,8 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
                 for item in items:
                     lst = to_listing(item, kind, selectors["base_url"], cfg.bazos_psc)
                     if lst is None or not lst.in_area:
+                        if item.get("psc") and lst is not None and match_town(item["location_text"]):
+                            unknown_psc[f'{normalize_psc(item["psc"])} ({item["location_text"]})'] += 1
                         continue
                     out.append(lst)
             if category_raw == 0:
@@ -144,6 +148,10 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
             raw_count += category_raw
 
     log.info("Bazoš: %d inzerátů ve sledovaných obcích (z %d prošlých)", len(out), raw_count)
+    if unknown_psc:
+        # většinou vesnice pod názvem okresního města; skutečnou část města přidej do towns.py
+        log.info("Bazoš: PSČ mimo seznam u názvu sledované obce: %s", ", ".join(
+            f"{k} ×{n}" for k, n in unknown_psc.most_common(10)))
     if raw_count and no_psc > raw_count / 2:
         # bez PSČ se obec bere z názvu, a ten na Bazoši lže ("Šumperk" u Hanušovic)
         log.error("Bazoš: %d z %d inzerátů bez PSČ — změnil se web? Obec se pak bere jen z názvu "

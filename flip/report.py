@@ -10,6 +10,11 @@ před ~4 týdny, jinak minulý týden) — týden je při pár inzerátech v obc
 Třetí zpráva = rychlost trhu po obcích od minulé tabulky: kolik přibylo, kolik
 zmizelo (nejspíš prodané), kolik zlevnilo a kolik dní typicky vydrží online.
 
+Šipka změny (▲▼) jen u obcí s aspoň MIN_N_FOR_CHANGE inzeráty v obou snímcích: v datech
+z prosince 2026 se medián obcí s pár inzeráty hýbal týden od týdne o 30–50 % (Lipová-lázně
+domy −50 %, Loštice +45 %), zatímco velká města o 1 %. Novostavby se nepočítají (od
+prosince 2026); snímky z doby před tím se se šipkami nesrovnávají (meta report_basis_after).
+
 ⚠️ Jsou to NABÍDKOVÉ ceny z portálů; skutečné prodejní ceny se nezveřejňují.
 """
 
@@ -36,6 +41,7 @@ CSV_NAME = "town_prices.csv"
 TREND_TIERS = ((90, 60), (28, 21))
 SPEED_DAYS_WINDOW = 90       # "typicky online N dní" z inzerátů zmizelých za posledních 90 dní
 MIN_GONE_FOR_DAYS = 3
+MIN_N_FOR_CHANGE = 10        # s méně inzeráty v obci je pohyb mediánu jen šum -> bez šipky
 
 CSV_HEADER = ["date", "town", "kind", "listings", "median_per_m2", "median_price",
               "renovated_per_m2", "to_renovate_per_m2"]
@@ -55,8 +61,9 @@ def _k(value: float | None) -> str:
     return f"{round(value / 1000)}k" if value else "–"
 
 
-def _change(now: float, before: float | None) -> str:
-    if not before:
+def _change(now: float, before: float | None, n_now: int = MIN_N_FOR_CHANGE,
+            n_before: int = MIN_N_FOR_CHANGE) -> str:
+    if not before or min(n_now, n_before) < MIN_N_FOR_CHANGE:
         return ""
     pct = (now / before - 1) * 100
     if abs(pct) < 1:
@@ -83,9 +90,10 @@ def reference_label(taken_at: str | None, now: datetime) -> str:
     return f"{short_date(taken_at)} ({days} days ago)"
 
 
-def format_report(averages: list[TownAverage], previous: dict[tuple[str, str], float], window_days: int,
-                  compared_with: str = "last week") -> list[str]:
-    """Jedna zpráva pro byty, jedna pro domy (kvůli limitu délky Telegramu)."""
+def format_report(averages: list[TownAverage], previous: dict[tuple[str, str], tuple[float, int]],
+                  window_days: int, compared_with: str = "last week") -> list[str]:
+    """Jedna zpráva pro byty, jedna pro domy (kvůli limitu délky Telegramu).
+    `previous` = (obec, typ) -> (medián Kč/m², počet inzerátů) ze srovnávaného snímku."""
     messages = []
     for kind, title in (("byt", "🏢 Flats"), ("dum", "🏡 Houses")):
         items = [a for a in averages if a.kind == kind]
@@ -95,12 +103,14 @@ def format_report(averages: list[TownAverage], previous: dict[tuple[str, str], f
                  f"<i>listings seen in the last {window_days} days; change vs {compared_with}</i>", "<pre>"]
         lines.append(f"{'town':17}{'n':>4}{'per m²':>8}{'reno':>6}{'raw':>6}")
         for a in items:
-            change = _change(a.median_ppm2, previous.get((a.town, a.kind)))
+            before, n_before = previous.get((a.town, a.kind), (None, 0))
+            change = _change(a.median_ppm2, before, a.n, n_before)
             lines.append(f"{html.escape(a.town[:16]):17}{a.n:>4}{_k(a.median_ppm2):>8}"
                          f"{_k(a.renovated_ppm2):>6}{_k(a.needs_reno_ppm2):>6}{change}")
         lines.append("</pre>")
         lines.append("<i>reno = already renovated, raw = needs renovation. A flip works where reno − raw is "
-                     "well above the renovation cost (~25k/m² flats, ~30k/m² houses).</i>")
+                     f"well above the renovation cost (~25k/m² flats, ~30k/m² houses). New builds are left out; "
+                     f"▲▼ only for towns with {MIN_N_FOR_CHANGE}+ listings.</i>")
         messages.append("\n".join(lines))
     return messages
 
@@ -222,10 +232,18 @@ def send_town_report(store: Store, cfg: FlipConfig, notifier: Notifier) -> bool:
         log.info("Týdenní tabulka: zatím málo inzerátů, nic neposílám")
         return False
     now = store.now()
-    reference = pick_reference(store.town_stats_dates(), now)
+    dates = store.town_stats_dates()
+    basis = store.meta_get("report_basis_after")      # starší snímky počítaly i novostavby
+    if basis:
+        dates = [d for d in dates if d > basis]
+    reference = pick_reference(dates, now)
     prev_rows = store.town_stats_at(reference) if reference else []
-    previous = {(r["town"], r["kind"]): r["median_ppm2"] for r in prev_rows}
-    messages = format_report(averages, previous, cfg.town_report_window_days, reference_label(reference, now))
+    previous = {(r["town"], r["kind"]): (r["median_ppm2"], r["n"]) for r in prev_rows}
+    if reference is None and basis:
+        compared_with = "nothing this week: new builds are now left out, so older weeks don't compare"
+    else:
+        compared_with = reference_label(reference, now)
+    messages = format_report(averages, previous, cfg.town_report_window_days, compared_with)
     last, _ = store.last_town_stats()
     since = datetime.fromisoformat(last) if last else now - timedelta(days=max(cfg.town_report_days, 7))
     if speed := format_speed(market_speed(store, since), since):

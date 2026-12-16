@@ -11,28 +11,38 @@ Pravidla notifikací:
     inzeráty, které v ní už 2 dny nejsou, jako zmizelé (gone_at) — nejspíš prodané.
   * Zdroj, který nic nerozparsuje (0 inzerátů), se počítá jako selhání — nejspíš
     změna webu; po N selháních v kuse přijde jedno varování.
+  * Realingo u nových inzerátů ~2 dny skrývá cenu -> zpráva počká, až ji ukáže (nejdéle
+    PRICE_HOLD_HOURS). Když už zpráva odešla bez ceny a cena se objeví, přijde 💰.
+  * Novostavby a projekty se neposílají (SKIP_NEW_BUILDS) — flip z nich neuděláš.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from flip.config import FlipConfig
 from flip.dedup import is_duplicate
 from flip.market import MarketData, analyze
 from flip.model import FetchResult, Listing
 from flip.notifier import (Notifier, format_drop, format_favorite_change, format_gone, format_new,
-                           format_summary_line)
+                           format_catch_up, format_price_shown, format_summary_line)
 from flip.sanity import clean
 from flip.scoring import ScoreResult, score_listing
 from flip.sources import DISPLAY_NAMES, SOURCES
 from flip.store import Store, cluster_key
+from flip.market import is_new_build
+from flip.model import listing_from_row
 
 log = logging.getLogger("flip.pipeline")
 
 HOT_DETAIL_ON_BASELINE = 5
+# Realingo ukazuje cenu nového inzerátu až po ~48 h (prosinec 2026: medián 48 h, u třetiny
+# nových inzerátů). Zpráva bez ceny = skóre jen ze stavu a když se cena objevila, nepřišlo nic.
+PRICE_HOLD_HOURS = {"realingo": 72}
+CATCH_UP_SEEN_DAYS = 14          # shrnutí po aktualizaci jen s inzeráty viděnými nedávno
 
 
 @dataclass
@@ -45,6 +55,8 @@ class RunStats:
     drops_sent: int = 0
     duplicates: int = 0
     gone: int = 0
+    held: int = 0                 # čeká se, až web ukáže cenu
+    prices_shown: int = 0         # 💰 cena se objevila u inzerátu poslaného bez ceny
     baseline: bool = False
     error: str | None = None
     scored: list[tuple[Listing, ScoreResult]] = field(default_factory=list)
@@ -52,6 +64,8 @@ class RunStats:
 
 def eligible(lst: Listing, cfg: FlipConfig) -> bool:
     """Má se o tomhle inzerátu vůbec posílat zpráva? (cenu řeší within_budget po skórování)"""
+    if cfg.skip_new_builds and is_new_build(lst.building_condition):
+        return False
     return lst.in_area and cfg.wants_kind(lst.kind) and cfg.area_ok(lst.area_m2)
 
 
@@ -60,10 +74,11 @@ def over_budget(lst: Listing, cfg: FlipConfig) -> bool:
 
 
 def within_budget(lst: Listing, res: ScoreResult, cfg: FlipConfig) -> bool:
-    """V rozpočtu, nebo dražší, ale výrazně levná za m² proti typické ceně v obci."""
+    """V rozpočtu, nebo dražší, ale výrazně levná za m² proti typické ceně v obci
+    (ne nesmyslně levná — to bývá chyba v ceně nebo ploše)."""
     if not over_budget(lst, cfg):
         return True
-    return (cfg.over_budget_discount_pct > 0 and res.vs_median_pct is not None
+    return (cfg.over_budget_discount_pct > 0 and not res.price_suspect and res.vs_median_pct is not None
             and res.vs_median_pct <= -cfg.over_budget_discount_pct)
 
 
@@ -106,16 +121,74 @@ def _report_gone(store: Store, notifier: Notifier, cfg: FlipConfig, rows: list) 
 
 
 def _link_duplicate(store: Store, lst: Listing) -> None:
-    """Nový inzerát ve sledované obci: je to nemovitost, kterou už máme z jiného portálu?"""
+    """Nový inzerát ve sledované obci (nebo ten, u kterého se právě objevila cena): je to
+    nemovitost, kterou už máme z jiného portálu? Spojí se i s jeho případnými kopiemi."""
     row = store.get(*lst.key)
     if row is None or row["dup_of"]:
         return
     for cand in store.dedup_candidates(lst):
         if is_duplicate(lst, cand):
             canonical = cluster_key(cand["source"], cand["external_id"])
-            store.set_dup_of(lst.source, lst.external_id, canonical)
+            store.merge_cluster(cluster_key(*lst.key), canonical)
             log.info("%s #%s = stejná nemovitost jako %s", lst.source, lst.external_id, canonical)
             return
+
+
+def _price_pending(store: Store, lst: Listing) -> bool:
+    """Nový inzerát bez ceny ze zdroje, který cenu ukazuje se zpožděním -> zpráva počká."""
+    hours = PRICE_HOLD_HOURS.get(lst.source)
+    row = store.get(*lst.key) if hours and not lst.price else None
+    if row is None:
+        return False
+    try:
+        return store.now() - datetime.fromisoformat(row["first_seen"]) < timedelta(hours=hours)
+    except (TypeError, ValueError):
+        return False
+
+
+def _seen_at_start(store: Store, key: str) -> bool:
+    """Byla nemovitost na webu už při prvním běhu zdroje (tehdy se jen potichu označila)?"""
+    source, _, external_id = key.partition(":")
+    row = store.get(source, external_id)
+    return bool(row and row["seen_at_start"])
+
+
+def _send_catch_up(store: Store, notifier: Notifier, cfg: FlipConfig, markets: dict[str, MarketData]) -> set[str]:
+    """Jednou po aktualizaci (Store._fix_catch_up): inzeráty, které teď splňují podmínky pro
+    zprávu, ale ještě nepřišly (omylem schované jako kopie jiné nemovitosti, dražší a levné
+    proti domům ve stejném stavu…), přijdou jedním shrnutím místo desítek zpráv. Vrací klíče,
+    které na shrnutí ještě čekají (odeslání selhalo) — ty se jednotlivě neposílají."""
+    if not store.meta_get("catch_up"):
+        return set()
+    since = (store.now() - timedelta(days=CATCH_UP_SEEN_DAYS)).isoformat(timespec="seconds")
+    rows = store.conn.execute(
+        """SELECT * FROM listings l WHERE town IS NOT NULL AND dup_of IS NULL AND gone_at IS NULL AND last_seen >= ?
+             AND NOT EXISTS (SELECT 1 FROM notified n WHERE n.cluster_key = l.source || ':' || l.external_id)""",
+        (since,)).fetchall()
+    items: list[tuple[Listing, ScoreResult]] = []
+    for row in rows:
+        if not store.baseline_done(row["source"]):
+            continue                              # první běh zdroje má vlastní shrnutí
+        lst = clean(listing_from_row(row))
+        if lst is None or not eligible(lst, cfg) or _price_pending(store, lst):
+            continue
+        try:
+            _, res = _score(store, lst, markets, cfg)
+        except Exception as exc:  # noqa: BLE001 – vadný inzerát nesmí shodit běh
+            log.error("%s #%s: skórování selhalo: %s", lst.source, lst.external_id, exc)
+            continue
+        if within_budget(lst, res, cfg):
+            items.append((lst, res))
+    unhidden = set(json.loads(store.meta_get("unhidden") or "[]"))
+    hidden = sum(1 for lst, _ in items if cluster_key(*lst.key) in unhidden)
+    if items and not notifier.send(format_catch_up(items, hidden, cfg.baseline_top_n)):
+        return {cluster_key(*lst.key) for lst, _ in items}
+    for lst, res in items:
+        store.mark_notified(cluster_key(*lst.key), lst.price, res.score)
+    store.meta_set("catch_up", None)
+    store.meta_set("unhidden", None)
+    log.info("Shrnutí po aktualizaci: %d inzerátů (%d dřív schovaných jako duplicita)", len(items), hidden)
+    return set()
 
 
 def _score(store: Store, lst: Listing, markets: dict[str, MarketData], cfg: FlipConfig) -> tuple[str, ScoreResult]:
@@ -150,6 +223,8 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
                 key = store.cluster_of(*lst.key)
                 if store.is_favorite(key):
                     fav_changes[key] = (lst, prev["price"])
+            if changed and prev["price"] is None and lst.price and lst.in_area:
+                _link_duplicate(store, lst)      # cena se objevila -> teprve teď jde poznat kopii
         elif lst.in_area:
             _link_duplicate(store, lst)
 
@@ -158,9 +233,12 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
         gone = store.mark_gone(source, [k for k in ("byt", "dum") if cfg.wants_kind(k)])
         stats.gone = len(gone)
         _report_gone(store, notifier, cfg, gone)
+    # hlavní inzerát zmizel nebo ho jeho web neukazuje, ale kopie jinde je online -> povede kopie
+    store.reroot_offline_clusters()
 
     # 2) trh až po uložení dávky (nové inzeráty už jsou ve srovnání)
     markets = load_markets(store, cfg)
+    catch_up = set() if stats.baseline else _send_catch_up(store, notifier, cfg, markets)
 
     # 3) skóre + rozhodnutí o zprávě
     baseline_items: list[tuple[Listing, ScoreResult]] = []
@@ -181,6 +259,11 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
 
         done = store.notified(key)
         if done is None:
+            if key in catch_up:
+                continue                          # čeká na shrnutí 🔄 po aktualizaci
+            if not stats.baseline and _price_pending(store, lst):
+                stats.held += 1                   # Realingo cenu ukáže do ~2 dnů -> zpráva až s ní
+                continue
             if key != cluster_key(*lst.key):
                 # duplikát nemovitosti, která ještě nešla ven (např. kanonická je nad rozpočtem)
                 stats.duplicates += 1
@@ -192,6 +275,15 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
             continue
 
         last = done["last_notified_price"]
+        if lst.price and last is None and not stats.baseline:
+            # zpráva šla bez ceny ("na dotaz" / Realingo ji ještě skrýval) -> teď je cena známá.
+            # Co se jen potichu označilo při prvním běhu zdroje, žádnou zprávu nedostalo -> jen zapsat.
+            silent = _seen_at_start(store, key)
+            if silent or notifier.send(_with_budget_note(format_price_shown(lst, res), lst, res, cfg),
+                                       similar_key=lst.key):
+                store.mark_notified(key, lst.price, res.score)
+                stats.prices_shown += not silent
+            continue
         if lst.price and last and lst.price <= last * (1 - cfg.price_drop_alert_pct / 100):
             # oznámená cena v historii TOHOTO inzerátu není -> pochází z jiného webu
             other_site = last not in {p for p, _ in store.price_history(*lst.key)}
@@ -218,9 +310,10 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
             store.mark_baseline_done(source)
 
     log.info(
-        "%s: staženo=%d | v obcích=%d | v rozpočtu=%d | nové=%d | zlevnění=%d | duplicity=%d | zmizelo=%d%s",
+        "%s: staženo=%d | v obcích=%d | v rozpočtu=%d | nové=%d | zlevnění=%d | duplicity=%d | zmizelo=%d"
+        " | čeká na cenu=%d | cena doplněna=%d%s",
         source, stats.fetched, stats.in_area, stats.eligible, stats.new_sent, stats.drops_sent,
-        stats.duplicates, stats.gone, " | PRVNÍ BĚH" if stats.baseline else "",
+        stats.duplicates, stats.gone, stats.held, stats.prices_shown, " | PRVNÍ BĚH" if stats.baseline else "",
     )
     return stats
 

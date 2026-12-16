@@ -114,6 +114,7 @@ class FlipConfig:
     area_max: float = 0.0             # 0 = bez omezení
     include_flats: bool = True
     include_houses: bool = True
+    skip_new_builds: bool = True      # novostavby a projekty neposílat (flip z nich není)
 
     # --- ekonomika flipu --- #
     reno_cost_flat_m2: int = 25_000   # Kč/m² užitné plochy, celková rekonstrukce bytu
@@ -188,6 +189,7 @@ def load_config(env_file: str = ".env") -> FlipConfig:
         area_max=_get_float("AREA_MAX", 0.0),
         include_flats=_get_bool("INCLUDE_FLATS", True),
         include_houses=_get_bool("INCLUDE_HOUSES", True),
+        skip_new_builds=_get_bool("SKIP_NEW_BUILDS", True),
         reno_cost_flat_m2=_get_int("RENO_COST_FLAT_M2", 25_000),
         reno_cost_house_m2=_get_int("RENO_COST_HOUSE_M2", 30_000),
         sale_factor=_get_float("SALE_FACTOR", 0.92),

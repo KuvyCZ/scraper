@@ -34,14 +34,14 @@ class Town:
 # dostupný). Pokud `python main.py check` hlásí Bazoš PSČ, které nesedí, oprav je tady.
 TOWN_INFO: dict[str, Town] = {
     # --- okres Olomouc ---
-    "Olomouc": Town("Olomouc", 100_000, ("779 00", "772 00", "783 71"), (
+    "Olomouc": Town("Olomouc", 100_000, ("779 00", "772 00", "783 71", "783 01"), (
         "Nová Ulice", "Hodolany", "Neředín", "Slavonín", "Nemilany", "Holice", "Chomoutov", "Černovír",
         "Hejčín", "Řepčín", "Lazce", "Klášterní Hradisko", "Nové Sady", "Povel", "Pavlovičky", "Bělidla",
         "Chválkovice", "Droždín", "Lošov", "Radíkov", "Svatý Kopeček", "Týneček", "Topolany", "Nedvězí")),
     "Šternberk": Town("Olomouc", 13_500, ("785 01",)),
     "Uničov": Town("Olomouc", 11_000, ("783 91",)),
     "Litovel": Town("Olomouc", 9_800, ("784 01",)),
-    "Hlubočky": Town("Olomouc", 4_000, ("783 61",), ("Mariánské Údolí", "Hrubá Voda")),
+    "Hlubočky": Town("Olomouc", 4_000, ("783 61", "783 65"), ("Mariánské Údolí", "Hrubá Voda")),
     "Velká Bystřice": Town("Olomouc", 3_400, ("783 53",)),
     "Bohuňovice": Town("Olomouc", 3_400, ("783 14",)),
     "Štěpánov": Town("Olomouc", 3_400, ("783 13",)),
@@ -51,7 +51,7 @@ TOWN_INFO: dict[str, Town] = {
     "Horka nad Moravou": Town("Olomouc", 2_500, ("783 35",)),
     "Náměšť na Hané": Town("Olomouc", 2_000, ("783 44",)),
     # --- okres Prostějov ---
-    "Prostějov": Town("Prostějov", 43_000, ("796 01", "796 04"), (
+    "Prostějov": Town("Prostějov", 43_000, ("796 01", "796 04", "796 03", "798 11"), (
         "Krasice", "Čechovice", "Čechůvky", "Domamyslice", "Vrahovice", "Žešov")),
     "Kostelec na Hané": Town("Prostějov", 2_900, ("798 41",)),
     "Konice": Town("Prostějov", 2_800, ("798 52",)),
@@ -61,7 +61,7 @@ TOWN_INFO: dict[str, Town] = {
     "Přerov": Town("Přerov", 41_000, ("750 02", "751 24"), (
         "Předmostí", "Lověšice", "Kozlovice", "Henčlov", "Dluhonice", "Žeravice", "Vinary", "Čekyně",
         "Penčice", "Popovice", "Lýsky", "Újezdec")),
-    "Hranice": Town("Přerov", 18_000, ("753 01",), ("Drahotuše", "Slavíč", "Velká", "Lhotka")),
+    "Hranice": Town("Přerov", 18_000, ("753 01", "753 61"), ("Drahotuše", "Slavíč", "Velká", "Lhotka")),
     "Lipník nad Bečvou": Town("Přerov", 8_000, ("751 31",)),
     "Kojetín": Town("Přerov", 6_000, ("752 01",)),
     "Tovačov": Town("Přerov", 2_300, ("751 01",)),

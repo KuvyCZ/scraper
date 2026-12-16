@@ -70,6 +70,16 @@ class Listing:
         return None
 
 
+LISTING_ROW_FIELDS = ("source", "external_id", "url", "kind", "subtype", "price", "area_m2", "land_m2", "town",
+                      "locality", "description", "building_condition", "energy_rating", "gps_lat", "gps_lon",
+                      "parse_confidence")
+
+
+def listing_from_row(row) -> Listing:
+    """Řádek tabulky listings -> Listing (pro přepočet skóre uložených inzerátů)."""
+    return Listing(**{f: row[f] for f in LISTING_ROW_FIELDS})
+
+
 @dataclass
 class FetchResult:
     """Výsledek jednoho běhu zdroje.

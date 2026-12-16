@@ -7,8 +7,9 @@ Personal, non-commercial use.
 **Towns:** about 40 towns of roughly 2,000+ people in all five okresy (Olomouc, Prostějov,
 Přerov, Šumperk, Jeseník); small villages are left out. The list, with approximate
 populations, is in `flip/towns.py` — add or remove a town there.
-On Bazoš the town is picked by **postal code (PSČ)**, not by the town name; change the list
-with `BAZOS_PSC` in `.env` (see `.env.example`).
+On Bazoš and Realingo the town is picked by the **exact postal code (PSČ)**, not by the town
+name: a village ad that says "Olomouc" but has a village PSČ (Šumvald 783 85) is left out.
+Change the list with `BAZOS_PSC` in `.env` (see `.env.example`).
 
 **Sites:** Sreality · Realingo · Bazoš · reality-sumperk.cz
 
@@ -21,6 +22,12 @@ with `BAZOS_PSC` in `.env` (see `.env.example`).
 - **📉 Price drop** when a listing you've already seen gets ≥ 3 % cheaper, including when the
   same property shows up cheaper on another site.
 - **First run:** instead of 50+ messages you get one summary with the top 10 (🔥 ones also in full).
+- **Realingo hides the price of a new listing for about 2 days.** Its listings without a price wait
+  up to 3 days for it, so you get them once, with the price. A listing you did get without a price
+  gets one short **💰 Price now shown** line when the price appears.
+- **⚠️ Suspiciously low price** (under a quarter of what similar listings cost per m²: usually a share,
+  an auction, a euro price or a typo): sent with a warning, but no flip estimate and never 🔥.
+  Made-up prices like 1 234 567 or 13 987 654 Kč and prices in euro count as "price on request".
 - **⚠️ A warning** if a site fails 3 runs in a row (sent once, not every run).
 - **🔎 Similar nearby button** under each listing: tap it and the bot replies with comparable
   listings in the same town (same type, similar size), their price per m² and how this one compares.
@@ -29,7 +36,11 @@ with `BAZOS_PSC` in `.env` (see `.env.example`).
   (flats and houses, renovated vs. to renovate) with the change since last week. Each week is also
   added to `data/town_prices.csv`, which opens in Excel. Change with `TOWN_REPORT_DAYS`.
 
-The same property listed on several sites is sent **once**, with "also on …" links.
+The same property listed on several sites is sent **once**, with "also on …" links. Similar size
+and price alone are not enough: when both ads have a description, the texts must not be completely
+different unless they name the same street (in December 2026, 249 different flats had been merged
+this way and never sent). When the site of the first ad drops it but the copy is still online
+elsewhere, the copy takes over under the same `#number`.
 
 Example:
 ```
@@ -50,7 +61,7 @@ Example:
 |---|---|---|
 | Condition | 30 % | Needs renovation? Uses the site's structured condition first, then the text ("k rekonstrukci", "původní stav", umakart…); energy class F/G adds a bit |
 | Flip margin | 30 % | `price after renovation × 0.92 − price − renovation − 5 % costs`. Full points at 25 % margin |
-| Price vs market | 25 % | Price per m² vs the median of similar listings (same type, similar size). Full points at 40 % below median |
+| Price vs market | 25 % | Price per m² vs the median of similar listings (same type, similar size, and the same condition when there are enough: to-renovate vs. to-renovate). Full points at 40 % below median |
 | Motivated seller | 15 % | Price drops, months on the market, "dědictví / rychlé jednání" in the text |
 
 - **Price after renovation** = median price per m² of similar listings that are already renovated × size.
@@ -58,13 +69,19 @@ Example:
 - **Comparison area:** the listing's **own town** first (Olomouc and a village have very different
   prices). If there are fewer than 5 similar listings there, it widens to the watched towns of the
   same okres, then to the whole kraj. Sreality stores the whole kraj for exactly this reason.
+  Listings from other towns are **scaled to this town's price level** (per m², Olomouc flats cost
+  about 2.5× Moravský Beroun ones, houses about 3.5×), so a small town no longer looks like a bargain
+  next to city prices.
+- **Left out of every comparison:** new builds and developer projects (other prices: VAT, finish),
+  and prices far from their town's level (typos). A project selling 10 apartments counts as one listing.
 - **`python main.py towns`** prints each town's typical price per m² (flats and houses), plus
   renovated vs. to-renovate where there are enough listings — a quick view of where flips can work.
 - **Missing data is never guessed.** That signal is skipped and its weight goes to the others.
 - **Serious risks halve the score and never get 🔥:** only a share of the property (podíl), an
   auction, or an attic space. They are still shown in the message, together with co-op flats,
   sitting tenants and easements.
-- **Excluded entirely:** small cabins (chata), new builds sold "na klíč", plots.
+- **Excluded entirely:** small cabins (chata), new builds and projects (`SKIP_NEW_BUILDS=false`
+  sends them again), plots.
 - **Chalupy** are included but tagged, so you check they're livable year-round.
 
 ⚠️ All prices are **asking prices**; sites don't publish what properties actually sold for.
@@ -126,8 +143,9 @@ Write these to the bot (it only answers your own `TELEGRAM_CHAT_ID`):
 | `/fav 1234 note` | save to favourites (or tap ⭐ Save under any listing). Favourites report **every** price change and when they disappear |
 | `/favs`, `/unfav 1234` | list favourites with their current price / remove one |
 
-Every listing has a short number (`#1234`) in messages, `/drops`, `/stale`, `/best` and the Excel file.
 | `/help` | the list of commands |
+
+Every listing has a short number (`#1234`) in messages, `/drops`, `/stale`, `/best` and the Excel file.
 
 ### What the history is used for
 
@@ -143,12 +161,13 @@ Every listing has a short number (`#1234`) in messages, `/drops`, `/stale`, `/be
 - **Measured haggling**: once 30+ listings watched from the start have gone, the profit estimate uses
   how much their asking price really fell (per okres, else kraj) plus 5 % haggling, instead of the
   fixed `SALE_FACTOR`.
-- **Fresh details**: listings in your towns get their description re-read every 2 weeks
-  (30 per run), so a new "sleva" or condition shows up.
+- **Fresh details**: listings in your towns that are still online get their description re-read
+  every 2 weeks (30 per run, ones never read first), so a new "sleva" or condition shows up.
 - **Cheaper on another site**: the same flat on another site counts as a duplicate even with up to
   15 % price difference when both name the same street; if it's cheaper there, you get a message.
 - **Weekly table**: price change vs ~3 months ago (or ~4 weeks, or last week while there is
-  no older table yet), plus a *market speed* table per town: new, gone, price cuts and the
+  no older table yet), shown only for towns with 10+ listings (fewer swing ±30 % by chance),
+  plus a *market speed* table per town: new, gone, price cuts and the
   typical number of days a listing stays online. Once there's enough data, a *score check* says
   whether the 🔥 listings really went faster than the rest.
 
@@ -171,11 +190,13 @@ category codes it doesn't recognise.
 | Path | What |
 |---|---|
 | `main.py` | entry point and commands |
-| `flip/towns.py` | the six towns and their parts, address matching |
+| `flip/towns.py` | the watched towns, their PSČ and parts, address matching |
 | `flip/sources/*.py` | one module per site + `selectors/*.json` |
 | `flip/pipeline.py` | one run: fetch → store → dedupe → score → notify |
 | `flip/market.py` | comparable listings, median, price after renovation |
 | `flip/scoring.py` | flip score and margin estimate |
+| `flip/dedup.py` | is it the same property? (size, price, layout, street, description text) |
+| `flip/sanity.py` | throws out obvious data errors: rentals, made-up and euro prices, plot as house size |
 | `flip/text.py` | reading condition, risks and house type from listing text |
 | `flip/store.py` | SQLite: listings, price history, what was sent, source health |
 | `flip/notifier.py` | Telegram messages |
