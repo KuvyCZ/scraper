@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import re
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -29,11 +30,41 @@ API_URL = "https://api.telegram.org/bot{token}/sendMessage"
 METHOD_URL = "https://api.telegram.org/bot{token}/{method}"
 SIMILAR_PREFIX = "sim:"           # callback_data tlačítka "🔎 Similar nearby": sim:{source}:{external_id}
 FAV_PREFIX = "fav:"               # callback_data tlačítka "⭐ Save": fav:{source}:{external_id}
-MAX_LEN = 4000  # Telegram limit 4096
+MAX_LEN = 4000  # Telegram limit 4096 znaků, počítá se VIDITELNÝ text (bez HTML značek a adres odkazů)
 
 
 def e(value: object) -> str:
     return html.escape(str(value)) if value is not None else "—"
+
+
+def visible_len(text: str) -> int:
+    """Délka, jak ji počítá Telegram: bez značek, v jednotkách UTF-16 (emoji = 2)."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)).encode("utf-16-le")) // 2
+
+
+def split_message(text: str, limit: int = MAX_LEN) -> list[str]:
+    """Dlouhá zpráva -> víc zpráv, dělí se jen mezi řádky (blok <pre> se zavře a znovu otevře).
+    Dřív se text uřízl na 4000. znaku i s adresami odkazů: /best 25 tak skončil uprostřed
+    <a href=…>, Telegram ho odmítl a nepřišlo nic."""
+    if visible_len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current: list[str] = []
+    size, in_pre = 0, False
+    for line in text.split("\n"):
+        n = visible_len(line) + 1
+        if n > limit:                      # jediný obří řádek: bez značek, ať se nerozbije HTML
+            line = html.escape(html.unescape(re.sub(r"<[^>]+>", "", line))[: limit // 2] + "…")
+            n = visible_len(line) + 1
+        if current and size + n > limit:
+            parts.append("\n".join(current) + ("</pre>" if in_pre else ""))
+            current, size = (["<pre>" + line] if in_pre else [line]), n
+        else:
+            current.append(line)
+            size += n
+        in_pre = (in_pre or "<pre>" in line) and "</pre>" not in line
+    parts.append("\n".join(current))
+    return [p for p in parts if visible_len(p.strip())]
 
 
 def czk(value: float | None) -> str:
@@ -162,9 +193,11 @@ def _body(lst: Listing, res: ScoreResult) -> list[str]:
     days = res.days_on_market or 0
     if res.listed_before_start:
         since = f"online {days}+ days" if days >= 1 else "already online"
-        extra.append(f"⏳ {since} (was up before watching started)")
+        extra.append(f"⏳ {since} (already up when first seen)")
     elif days >= 30:
         extra.append(f"⏳ {days} days on market")
+    if lst.reposts:
+        extra.append(f"🔁 ad deleted and posted again {lst.reposts}×, first seen {short_date(lst.first_posted)}")
     if res.motivated_text:
         extra.append("🏃 seller sounds motivated")
     lines.extend(extra)
@@ -246,6 +279,12 @@ def format_gone(row: Mapping[str, Any], steps: list[tuple[int, str]], days: int 
     return "\n".join(lines)
 
 
+def format_back_online(lst: Listing, res: ScoreResult, gone_at: str) -> str:
+    """🔁 nemovitost, o které přišlo 🏁 (zmizela), je zase v nabídce — prodej nejspíš nevyšel."""
+    head = f"🔁 <b>Back online</b> (it disappeared on {short_date(gone_at)}, so the sale may have fallen through)"
+    return "\n".join([head, header_title(lst, res), *_body(lst, res)])
+
+
 def format_favorite_change(lst: Listing, old_price: int, steps: list[tuple[int, str]]) -> str:
     """⭐ oblíbená nemovitost změnila cenu (i o méně než PRICE_DROP_ALERT_PCT)."""
     pct = ((lst.price or 0) / old_price - 1) * 100 if old_price else 0
@@ -294,6 +333,51 @@ def format_catch_up(items: list[tuple[Listing, ScoreResult]], hidden: int, top_n
     return "\n".join(lines)
 
 
+def format_outage(name: str, days: int, new: list[tuple[Listing, ScoreResult]],
+                  drops: list[tuple[Listing, ScoreResult, int]], top_n: int) -> str:
+    """🔄 zdroj po výpadku zase běží: jedno shrnutí místo desítek zpráv o tom, co přibylo a zlevnilo."""
+    lines = [f"🔄 <b>{e(name)} is back after {days} days without data</b>"]
+    if not new and not drops:
+        lines.append("Nothing new for you in that time.")
+        return "\n".join(lines)
+    lines.append(f"In that time: {len(new)} new listing{'s' if len(new) != 1 else ''} and "
+                 f"{len(drops)} price drop{'s' if len(drops) != 1 else ''} on ones you were sent.")
+    if new:
+        ranked = sorted(new, key=lambda x: (x[1].hot, x[1].score or 0), reverse=True)[:top_n]
+        lines.append(f"\n<b>Top {len(ranked)} new:</b>")
+        lines += [format_summary_line(lst, res) for lst, res in ranked]
+    if drops:
+        biggest = sorted(drops, key=lambda x: x[0].price / x[2])[:top_n]
+        lines.append(f"\n<b>Biggest price drop{'s' if len(biggest) != 1 else ''}:</b>")
+        lines += [f"📉 {(lst.price / old - 1) * 100:.0f} % ".replace("-", "−")
+                  + format_summary_line(lst, res).partition(" ")[2] for lst, res, old in biggest]
+    lines.append("\n/best, /latest and /drops show the rest. From now on you get each one as usual.")
+    return "\n".join(lines)
+
+
+def format_no_kind(name: str, kind: str) -> str:
+    """⚠️ zdroj běží, ale jeden typ nemovitostí z něj vůbec nechodí."""
+    missing, other = ("flats", "houses") if kind == "byt" else ("houses", "flats")
+    return (f"⚠️ <b>{e(name)} shows no {missing}</b>\nIt has sent {other} but not a single {missing[:-1]} for two "
+            f"days. The address of its {missing} page has probably changed, so the program needs a fix. "
+            "Everything else keeps working.")
+
+
+def format_gone_digest(rows: list[tuple[Mapping[str, Any], int | None, bool, int | None]], top_n: int) -> str:
+    """🏁 víc zmizelých naráz = jedna zpráva. rows: (řádek, dní online, "aspoň"?, číslo)."""
+    lines = [f"🏁 <b>{len(rows)} listings you were sent are gone</b> (most likely sold or withdrawn)", ""]
+    for row, days, at_least, code in rows[:top_n]:
+        bits = [e(describe_kind(SimpleNamespace(kind=row["kind"], subtype=row["subtype"]))), e(row["town"]),
+                czk(row["price"]) if row["price"] else "price on request"]
+        if days is not None:
+            bits.append(f"{days}{'+' if at_least else ''} days online")
+        lines.append(f"• {' · '.join(bits)}{code_tag(code)} — "
+                     + link(row["url"], DISPLAY_NAMES.get(row["source"], row["source"])))
+    if len(rows) > top_n:
+        lines.append(f"…and {len(rows) - top_n} more")
+    return "\n".join(lines)
+
+
 class Notifier:
     def __init__(self, token: str, chat_id: str, *, dry_run: bool = False, timeout: float = 15.0) -> None:
         self.token = token
@@ -303,8 +387,13 @@ class Notifier:
 
     def send(self, text: str, *, similar_key: tuple[str, str] | None = None) -> bool:
         """`similar_key` = (source, external_id): pod zprávu přidá tlačítka 🔎 Similar nearby a ⭐ Save."""
-        if len(text) > MAX_LEN:
-            text = text[: MAX_LEN - 1] + "…"
+        parts = split_message(text)
+        for part in parts[:-1]:
+            if not self._send_one(part):
+                return False
+        return self._send_one(parts[-1], similar_key=similar_key) if parts else False
+
+    def _send_one(self, text: str, *, similar_key: tuple[str, str] | None = None) -> bool:
         if self.dry_run:
             log.info("[dry_run] Telegram:\n%s", text)
             return True
@@ -355,6 +444,15 @@ class Notifier:
         except Exception as exc:  # noqa: BLE001
             log.error("Telegram sendDocument %s selhal: %s", filename, exc)
             return False
+
+    def send_crash_warning(self, source: str, failures: int, error: str) -> bool:
+        """Web odpověděl, ale inzeráty se nepodařilo zpracovat nebo uložit -> chyba programu."""
+        return self.send(
+            f"⚠️ <b>{e(DISPLAY_NAMES.get(source, source))}: nothing saved, {failures} runs in a row.</b>\n"
+            f"The site answers, but the scraper fails on its listings, so you get nothing new from it.\n"
+            f"Error: {e(error[:500])}\n"
+            "This is a bug in the scraper, not something you set wrong. Send this message to Claude."
+        )
 
     def send_failure_warning(self, source: str, failures: int, error: str) -> bool:
         return self.send(

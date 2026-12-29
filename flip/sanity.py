@@ -21,7 +21,7 @@ import logging
 import re
 
 from flip.model import Listing
-from flip.text import looks_like_rental, parse_area, parse_layout
+from flip.text import looks_like_rental, looks_like_wanted, parse_area, parse_layout
 
 log = logging.getLogger("flip.sanity")
 
@@ -41,7 +41,7 @@ def is_placeholder_price(price: int | None) -> bool:
     Realitky ji dávají místo ceny ("na dotaz"); skutečná cena tak nevypadá."""
     if not price:
         return False
-    digits = [int(d) for d in str(price)]
+    digits = [int(d) for d in str(round(price))]
     up = down = 1
     for a, b in zip(digits, digits[1:]):
         up = up + 1 if b == a + 1 else 1
@@ -87,7 +87,10 @@ def drop_bogus_price(lst: Listing) -> None:
 
 
 def clean(lst: Listing) -> Listing | None:
-    """Opraví/zahodí podezřelé hodnoty. None = inzerát vůbec není prodej (pronájem)."""
+    """Opraví/zahodí podezřelé hodnoty. None = inzerát vůbec není prodej (pronájem, poptávka)."""
+    if looks_like_wanted(lst.description):
+        log.info("%s #%s: poptávka (někdo shání, neprodává) — přeskočeno", lst.source, lst.external_id)
+        return None
     if lst.price is not None and lst.price < RENTAL_PRICE_MAX and looks_like_rental(lst.description):
         log.info("%s #%s: vypadá jako pronájem (%s Kč) — přeskočeno", lst.source, lst.external_id, lst.price)
         return None

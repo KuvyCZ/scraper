@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from flip.config import FlipConfig
-from flip.model import price_steps
+from flip.model import chain_history, price_steps
 from flip.notifier import Notifier, e
 from flip.report import CSV_NAME as TOWN_PRICES_CSV
 from flip.sources import DISPLAY_NAMES
@@ -37,7 +37,7 @@ CSV_COLUMNS = [
     "code", "town", "kind", "subtype", "status", "price", "first_price", "price_change_pct", "price_cuts",
     "area_m2", "land_m2", "price_per_m2", "vs_town_pct", "flip_profit", "score", "days_online",
     "online_before_watching", "first_seen", "last_seen", "gone_on", "also_on", "url", "source",
-    "locality", "condition",
+    "locality", "condition", "times_reposted",
 ]
 ONLINE_RECENT_DAYS = 3      # Bazoš "zmizení" nepozná: neviděný déle než tohle = "not seen lately"
 
@@ -116,7 +116,7 @@ def listings_csv(conn: sqlite3.Connection, now: datetime | None = None) -> tuple
         others = members.get(f'{row["source"]}:{row["external_id"]}', [])
         cluster = [row, *others]
         earliest = min(cluster, key=lambda m: m["first_seen"])
-        steps = price_steps(history.get((row["source"], row["external_id"]), []))
+        steps = price_steps(chain_history(row, others, lambda s, i: history.get((s, i), [])))
         first_price = steps[0][0] if steps else row["price"]
         change = round((row["price"] / first_price - 1) * 100, 1) if row["price"] and first_price else None
         cuts = sum(1 for (a, _), (b, _) in zip(steps, steps[1:]) if b < a)
@@ -131,9 +131,12 @@ def listings_csv(conn: sqlite3.Connection, now: datetime | None = None) -> tuple
             round((ppm2 / median - 1) * 100, 1) if ppm2 and median else None, margin, row["last_score"],
             days_online(earliest["first_seen"], row, now), "yes" if earliest["seen_at_start"] else "",
             earliest["first_seen"][:10], row["last_seen"][:10], (row["gone_at"] or "")[:10],
-            ", ".join(sorted({DISPLAY_NAMES.get(m["source"], m["source"]) for m in others})),
+            ", ".join(sorted({DISPLAY_NAMES.get(m["source"], m["source"]) for m in others
+                              if m["source"] != row["source"]})),
             row["url"], DISPLAY_NAMES.get(row["source"], row["source"]), row["locality"],
-            row["building_condition"],
+            row["building_condition"] or next((m["building_condition"] for m in others
+                                                if m["building_condition"]), None),
+            sum(1 for m in others if m["source"] == row["source"] and m["first_seen"] < row["first_seen"]),
         )])
     return out.getvalue().encode("utf-8-sig"), len(rows)
 
@@ -195,7 +198,14 @@ def cmd_status(message: dict[str, Any], store: Store, cfg: FlipConfig, notifier:
         last = (h["last_run_at"] or "never")[:16].replace("T", " ")
         fails = h["consecutive_failures"]
         name = e(DISPLAY_NAMES.get(h["source"], h["source"]))
-        lines.append(f"{'⚠️' if fails else '✅'} {name}: last run {last} UTC"
+        saved = store.last_saved(h["source"])       # běh "v pořádku", který nic neuložil, taky není v pořádku
+        stale = saved is not None and store.now() - saved > timedelta(days=1)
+        day_ago = (store.now() - timedelta(days=1)).isoformat(timespec="seconds")
+        seen = store.conn.execute("SELECT COUNT(*) FROM listings WHERE source = ? AND last_seen >= ?",
+                                  (h["source"], day_ago)).fetchone()[0]
+        lines.append(f"{'⚠️' if fails or stale else '✅'} {name}: last run {last} UTC, "
+                     + (f"<b>nothing saved since {saved:%d.%m. %H:%M}</b>" if stale
+                        else f"{seen} listings seen in 24 h")
                      + (f", failed {fails}× in a row" if fails else ""))
     if version := os.environ.get("APP_VERSION"):
         lines.append(f"🏷 version {e(version)}")

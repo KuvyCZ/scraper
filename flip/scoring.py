@@ -194,7 +194,7 @@ def score_listing(
         coverage = MIN_COVERAGE_FACTOR + (1 - MIN_COVERAGE_FACTOR) * total
         score = round(sum(WEIGHTS[k] * v for k, v in present.items()) / total * coverage * 100)
 
-    found_risks = risks(lst.description)
+    found_risks = risks(lst.description, lst.kind)
     serious = bool(SERIOUS_RISKS & set(found_risks))
     if score is not None and serious:
         score = round(score * 0.5)
@@ -204,6 +204,9 @@ def score_listing(
         hot = score >= cfg.hot_score or (estimate is not None and estimate.margin_pct >= cfg.hot_margin_pct)
     # bez ceny a srovnání je "skóre" jen o stavu — 🔥 jen s aspoň jedním cenovým signálem
     if s_cena is None and s_marze is None:
+        hot = False
+    # levný za m², ale rekonstrukce by podle vlastního odhadu skončila ve ztrátě (velký dům v malé obci)
+    if estimate is not None and estimate.margin < 0:
         hot = False
 
     return ScoreResult(

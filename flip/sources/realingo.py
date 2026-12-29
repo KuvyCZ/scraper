@@ -150,6 +150,11 @@ def _handle_item(item: dict[str, Any], selectors: dict[str, Any], cfg: FlipConfi
     return lst
 
 
+def _total_price(item: Any) -> int | None:
+    price = item.get("price") if isinstance(item, dict) else None
+    return price.get("total") if isinstance(price, dict) else None
+
+
 def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] = frozenset()) -> FetchResult:
     selectors = load_selectors()
     kw = {"robots": RobotsChecker(), "rate_limiter": RateLimiter()}
@@ -157,9 +162,11 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
     raw_count = 0
     unknown: Counter[str] = Counter()
     full_scan = True        # False = některý okres nedošel na konec (strop stránek / chyba stránky)
+    covered: dict[str, float | None] = {}    # okres -> do jaké ceny je prošlý celý (None = všechno)
 
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
         for district in cfg.realingo_districts:
+            top_price = 0
             for page in range(1, cfg.realingo_max_pages + 1):
                 url = build_list_url(selectors, district, page)
                 resp = polite_get(client, url, **kw)
@@ -173,7 +180,12 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
                     full_scan = False
                     break
                 if not items:
+                    if page > 1:
+                        covered[district] = None
+                    else:
+                        full_scan = False      # prázdná hned první strana = spíš chyba webu
                     break
+                top_price = max([top_price, *(p for p in map(_total_price, items) if p)])
                 raw_count += len(items)
 
                 for item in items:
@@ -188,8 +200,10 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
                         out.append(lst)
             else:
                 full_scan = False      # strop REALINGO_MAX_PAGES -> dražší inzeráty jsme neviděli
+                if top_price:
+                    covered[district] = top_price      # řazeno od nejlevnějšího -> levnější viděné jsou
 
     if unknown:
         log.info("Realingo: neznámé hodnoty (doplň do selectors/realingo.json): %s", dict(unknown.most_common(10)))
     log.info("Realingo: %d inzerátů ve sledovaných obcích (z %d prošlých)", len(out), raw_count)
-    return FetchResult(out, raw_count, full_scan=full_scan)
+    return FetchResult(out, raw_count, full_scan=full_scan, covered=covered)

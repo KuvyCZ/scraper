@@ -14,7 +14,7 @@ from flip.model import FetchResult
 from flip.sources import sreality
 from flip.store import Store
 
-from tests.helpers import config, make
+from tests.helpers import config, make, steady_watching
 from tests.test_pipeline import CapturingNotifier
 
 T0 = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
@@ -22,6 +22,7 @@ T0 = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
 class Base(unittest.TestCase):
     def setUp(self):
+        steady_watching(self)
         self.store = Store(":memory:")
         self.cfg = config(min_comps=3, telegram_chat_id="42")
         self.notifier = CapturingNotifier()

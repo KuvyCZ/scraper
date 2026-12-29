@@ -1,5 +1,5 @@
 {
-  "_comment": "Ověřeno živě 2026-07-24 proti www.reality-sumperk.cz pro byty (dispozice-scoped kategorie; ?sortBy=1 řazení NEMĚNÍ). house_paths NEOVĚŘENO — 'python main.py check' ukáže, jestli vrací inzeráty.",
+  "_comment": "Ověřeno živě 2026-07-24 proti www.reality-sumperk.cz pro byty (dispozice-scoped kategorie; ?sortBy=1 řazení NEMĚNÍ). house_paths: do prosince 2026 tu bylo /prodej/domy/, které neexistuje, takže za celou dobu nepřišel jediný dům; /prodej/rodinne-domy/ je adresa z indexu vyhledávače (29. 12. 2026).",
   "base_url": "https://www.reality-sumperk.cz",
   "flat_layout_paths": {
     "1+kk": "/prodej/byty/byty-1-kk/",
@@ -11,7 +11,7 @@
     "4+kk": "/prodej/byty/byty-4-kk/",
     "4+1": "/prodej/byty/byty-4-1/"
   },
-  "house_paths": ["/prodej/domy/"],
+  "house_paths": ["/prodej/rodinne-domy/"],
   "page_query_param": "strana",
   "listing_block_marker": "<div class=\"estate\">",
   "title_link_re": "<h3><a href=\"([^\"]+)\"[^>]*>([^<]*)</a></h3>",

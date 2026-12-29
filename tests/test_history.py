@@ -15,7 +15,7 @@ from flip.notifier import price_story
 from flip.sources import realingo, sreality
 from flip.store import Store
 
-from tests.helpers import config, make
+from tests.helpers import config, make, steady_watching
 from tests.test_pipeline import CapturingNotifier
 
 T0 = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
@@ -23,6 +23,7 @@ T0 = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
 class HistoryBase(unittest.TestCase):
     def setUp(self):
+        steady_watching(self)
         self.store = Store(":memory:")
         self.cfg = config(min_comps=3)
         self.notifier = CapturingNotifier()
@@ -138,7 +139,7 @@ class PriceStoryTests(HistoryBase):
         self.run_src([make(eid="0", price=4_000_000)])
         self.at(days=40)
         self.run_src([make(eid="0", price=3_500_000)])                  # zlevnění -> zpráva 📉
-        self.assertIn("online 40+ days (was up before watching started)", self.notifier.sent[-1])
+        self.assertIn("online 40+ days (already up when first seen)", self.notifier.sent[-1])
 
 
 class InsightTests(HistoryBase):

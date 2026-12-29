@@ -21,6 +21,8 @@ Tabulky:
   source_health  selhání zdroje v kuse (jedno varování, ne každý běh) + jestli už
                  proběhl první (baseline) běh.
   meta           jednorázové opravy dat (_fixups) a jejich čas; nezávislé na PRAGMA user_version.
+                 Také výpadky: "outage:<zdroj>" = od kdy nic neukládal (než odejde shrnutí),
+                 "resumed:<zdroj>" = kdy se naposledy vrátil.
 """
 
 from __future__ import annotations
@@ -31,20 +33,25 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from flip.dedup import TEXT_DIFFERENT, street_stems, text_similarity
-from flip.model import Listing, price_steps
+from flip.dedup import (REPOST_MIN_WORDS, TEXT_DIFFERENT, TEXT_SAME, clusters_fit, different_streets,
+                        online_together, same_property, street_stems, text_similarity)
+from flip.model import Listing, chain_history, price_steps
 from flip.sanity import (FLAT_AREA_RANGE, HOUSE_AREA_MAX, MIN_LAND_M2, MIN_SALE_PRICE, RENTAL_PRICE_MAX,
                          bogus_price_reason, is_placeholder_price)
-from flip.text import looks_like_rental
+from flip.text import looks_like_rental, looks_like_wanted
 from flip.towns import _PSC_RE, DEFAULT_PSC, match_town, match_town_by_psc, normalize_psc, okres_of, psc_fits_town
 
 # Zdroje, které při každém běhu projdou celou nabídku -> jen u nich má "zmizel z webu" smysl.
 GONE_TRACKED_SOURCES = ("sreality", "realingo", "reality_sumperk")
 GONE_AFTER_HOURS = 48            # chybí aspoň tak dlouho -> zmizel (ne jen výpadek jednoho běhu)
 GONE_MAX_SHARE = 0.30            # víc než 30 % nabídky naráz = chyba webu, ne vlna prodejů
+OUTAGE_HOURS = 48                # zdroj tak dlouho nic neuložil -> výpadek: návrat jedním shrnutím
 DETAIL_REFRESH_DAYS = 14         # detail inzerátu ve sledované obci znovu po 2 týdnech
 DETAIL_REFRESH_PER_RUN = 30      # max znovu-čtených detailů na běh zdroje (běh zůstane krátký)
 DETAIL_REFRESH_SEEN_DAYS = 3     # jen inzeráty, které zdroj nedávno ukázal (jinak se detail nepřečte nikdy)
+
+# Co se inzerátu smí doplnit od kopie téže nemovitosti (Sreality uvádí stav, Realingo a Bazoš ne)
+CLUSTER_FACTS = ("building_condition", "energy_rating", "area_m2", "land_m2", "subtype", "description")
 
 log = logging.getLogger("flip.store")
 
@@ -142,6 +149,12 @@ def iso(dt: datetime) -> str:
 
 def cluster_key(source: str, external_id: str) -> str:
     return f"{source}:{external_id}"
+
+
+def match_rank(row: Any, cand: Any) -> tuple[float, float]:
+    """Když sedí víc inzerátů: nejpodobnější text, pak nejbližší cena."""
+    gap = abs(row["price"] - cand["price"]) / max(row["price"], cand["price"]) if row["price"] and cand["price"] else 1.0
+    return (round(text_similarity(row["description"], cand["description"], REPOST_MIN_WORDS) or 0.0, 1), -gap)
 
 
 class Store:
@@ -381,29 +394,47 @@ class Store:
         self.conn.commit()
         return prev, price_changed
 
-    def mark_gone(self, source: str, kinds: Iterable[str]) -> list[sqlite3.Row]:
+    def mark_gone(self, source: str, kinds: Iterable[str],
+                  covered: dict[str, float | None] | None = None) -> list[sqlite3.Row]:
         """Po ÚPLNÉM průchodu zdroje: co v něm chybí aspoň GONE_AFTER_HOURS, z webu zmizelo.
         Když by to bylo víc než GONE_MAX_SHARE nabídky naráz, je to spíš chyba webu ->
-        nic se neoznačí. Vrací nově zmizelé řádky."""
+        nic se neoznačí. Vrací nově zmizelé řádky.
+        `covered` = zdroj prošel celé jen některé okresy (okres -> do jaké ceny, None = všechno);
+        posuzují se pak jen inzeráty, které by v prošlé části musely být."""
         kinds = list(kinds)
         if source not in GONE_TRACKED_SOURCES or not kinds:
             return []
+        resumed = self.meta_get(f"resumed:{source}")
+        if resumed and self.now() - datetime.fromisoformat(resumed) < timedelta(hours=GONE_AFTER_HOURS):
+            return []       # po výpadku je "neviděný 48 h" všechno -> nejdřív 48 h znovu sledovat
         marks = ",".join("?" * len(kinds))
         cutoff = iso(self.now() - timedelta(hours=GONE_AFTER_HOURS))
-        online = self.conn.execute(
-            f"SELECT COUNT(*) FROM listings WHERE source = ? AND gone_at IS NULL AND kind IN ({marks})",
-            (source, *kinds)).fetchone()[0]
-        where = f"source = ? AND gone_at IS NULL AND kind IN ({marks}) AND last_seen < ?"
-        params = (source, *kinds, cutoff)
-        rows = self.conn.execute(f"SELECT * FROM listings WHERE {where}", params).fetchall()
-        n = len(rows)
-        if n == 0:
+
+        def judged(r: sqlite3.Row) -> bool:
+            if covered is None:
+                return True
+            okres = okres_of(r["town"])
+            if okres not in covered:
+                return False
+            limit = covered[okres]
+            return limit is None or bool(r["price"] and r["price"] < limit)
+
+        online = [r for r in self.conn.execute(
+            f"SELECT * FROM listings WHERE source = ? AND gone_at IS NULL AND kind IN ({marks})",
+            (source, *kinds)) if judged(r)]
+        rows = [r for r in online if r["last_seen"] < cutoff]
+        if not rows:
             return []
-        if n > 5 and n > GONE_MAX_SHARE * online:
+        # Co chybí už přes týden úplných průchodů, chyba webu není; jinak by se pojistka
+        # po delší době sama zasekla (chybějících jen přibývá) a nezmizelo by už nikdy nic.
+        week = iso(self.now() - timedelta(hours=GONE_AFTER_HOURS, days=7))
+        n = sum(1 for r in rows if r["last_seen"] >= week)
+        if n > 5 and n > GONE_MAX_SHARE * len(online):
             log.warning("%s: %d z %d inzerátů naráz chybí — spíš chyba webu, neoznačuji jako zmizelé",
-                        source, n, online)
+                        source, n, len(online))
             return []
-        self.conn.execute(f"UPDATE listings SET gone_at = last_seen WHERE {where}", params)
+        self.conn.executemany("UPDATE listings SET gone_at = last_seen WHERE source = ? AND external_id = ?",
+                              [(r["source"], r["external_id"]) for r in rows])
         self.conn.commit()
         return [self.get(r["source"], r["external_id"]) for r in rows]
 
@@ -416,6 +447,27 @@ class Store:
     def price_steps(self, source: str, external_id: str) -> list[tuple[int, str]]:
         """Ceny v čase bez "cena na dotaz" a bez opakování: [(cena, kdy), …]."""
         return price_steps(self.price_history(source, external_id))
+
+    def last_saved(self, source: str) -> datetime | None:
+        """Kdy se naposledy uložil nějaký inzerát zdroje. Na rozdíl od source_health.last_run_at
+        to prozradí i běh, který web přečetl, ale nic neuložil."""
+        row = self.conn.execute("SELECT MAX(last_seen) AS t FROM listings WHERE source = ?", (source,)).fetchone()
+        return datetime.fromisoformat(row["t"]) if row and row["t"] else None
+
+    def outage_since(self, source: str) -> datetime | None:
+        """Volá se před uložením běhu. Vrací, od kdy zdroj nic neukládal, když to je aspoň
+        OUTAGE_HOURS, jinak None. Pamatuje si to v meta, dokud neodejde shrnutí (end_outage)."""
+        if stored := self.meta_get(f"outage:{source}"):
+            return datetime.fromisoformat(stored)
+        last = self.last_saved(source)
+        if last is None or self.now() - last < timedelta(hours=OUTAGE_HOURS):
+            return None
+        self.meta_set(f"outage:{source}", iso(last))
+        self.meta_set(f"resumed:{source}", iso(self.now()))
+        return last
+
+    def end_outage(self, source: str) -> None:
+        self.meta_set(f"outage:{source}", None)
 
     def _record_price(self, lst: Listing, now: str) -> None:
         self.conn.execute(
@@ -434,7 +486,47 @@ class Store:
             if getattr(lst, attr) is None and row[attr] is not None:
                 setattr(lst, attr, row[attr])
 
+    def fill_from_cluster(self, lst: Listing, members: list[sqlite3.Row] | None = None) -> None:
+        """Stav, plocha, energetický štítek… od kopie téže nemovitosti, když je tenhle inzerát
+        neuvádí. Jen pro skórování a zprávu, do DB se nezapisuje."""
+        if members is None:
+            members = self.cluster_members(self.cluster_of(*lst.key))
+        for attr in CLUSTER_FACTS:
+            if getattr(lst, attr) is None:
+                for m in members:
+                    if m[attr] is not None:
+                        setattr(lst, attr, m[attr])
+                        break
+
+    def with_cluster_facts(self, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+        """Totéž pro řádky, se kterými se srovnává. Hlavní inzerát z Realinga jinak přijde o stav,
+        který zná kopie ze Sreality (29. 12. 2026: 624 nemovitostí, z toho 61 novostaveb, které
+        se tak počítaly do cen obcí). Navíc `first_seen` = nejstarší spatření nemovitosti."""
+        members: dict[str, list[sqlite3.Row]] = {}
+        for m in self.conn.execute(f"""SELECT dup_of, first_seen, seen_at_start, {", ".join(CLUSTER_FACTS)}
+                                       FROM listings WHERE dup_of IS NOT NULL"""):
+            members.setdefault(m["dup_of"], []).append(m)
+        out = []
+        for r in rows:
+            d = dict(r)
+            for m in members.get(cluster_key(r["source"], r["external_id"]), ()):
+                for attr in CLUSTER_FACTS:
+                    if attr in d and d[attr] is None:
+                        d[attr] = m[attr]
+                if m["first_seen"] < d["first_seen"]:
+                    d["first_seen"], d["seen_at_start"] = m["first_seen"], m["seen_at_start"]
+            out.append(d)
+        return out
+
     def price_history(self, source: str, external_id: str) -> list[tuple[int | None, str]]:
+        """Historie cen i s dřívějšími vloženími téhož inzerátu na stejném webu (is_repost)."""
+        row = self.get(source, external_id)
+        if row is None:
+            return []
+        members = self.cluster_members(row["dup_of"] or cluster_key(source, external_id))
+        return chain_history(row, members, self._own_price_history)
+
+    def _own_price_history(self, source: str, external_id: str) -> list[tuple[int | None, str]]:
         rows = self.conn.execute(
             "SELECT price, seen_at FROM price_history WHERE source = ? AND external_id = ? ORDER BY seen_at, rowid",
             (source, external_id),
@@ -453,14 +545,38 @@ class Store:
     # ------------------------------------------------------------------ #
 
     def dedup_candidates(self, lst: Listing) -> list[sqlite3.Row]:
-        """Kanonické záznamy z JINÝCH portálů ve stejné obci a stejného typu."""
+        """Ostatní inzeráty ve stejné obci a stejného typu, z jiných webů i dřívější ze stejného.
+        I ty, které samy nejsou kanonické: třetí kopie může sedět jen na jednu z nich."""
         if lst.town is None:
             return []
         return self.conn.execute(
-            """SELECT * FROM listings
-               WHERE source != ? AND town = ? AND kind = ? AND dup_of IS NULL""",
-            (lst.source, lst.town, lst.kind),
+            "SELECT * FROM listings WHERE town = ? AND kind = ? AND NOT (source = ? AND external_id = ?)",
+            (lst.town, lst.kind, lst.source, lst.external_id),
         ).fetchall()
+
+    def link_same_property(self, source: str, external_id: str,
+                           candidates: list[sqlite3.Row]) -> tuple[str, list[sqlite3.Row]] | None:
+        """Najde mezi kandidáty tutéž nemovitost (kopie z jiného webu, nebo dřívější vložení na
+        stejném webu) a spojí s ní shluk inzerátu. Vrací (klíč shluku, jeho dosavadní členové)."""
+        row = self.get(source, external_id)
+        if row is None or row["dup_of"]:
+            return None
+        key = cluster_key(source, external_id)
+        ours = self.cluster_members(key)
+        matches = [c for c in candidates
+                   if (c["dup_of"] or cluster_key(c["source"], c["external_id"])) != key and same_property(row, c)]
+        for cand in sorted(matches, key=lambda c: match_rank(row, c), reverse=True):
+            canonical = cand["dup_of"] or cluster_key(cand["source"], cand["external_id"])
+            theirs = self.cluster_members(canonical)
+            if not clusters_fit(ours, theirs):
+                continue
+            self.merge_cluster(key, canonical)
+            head = next((m for m in theirs if m["dup_of"] is None), None)
+            if head is not None and head["source"] == source and not online_together(head, row):
+                self.reroot_cluster(canonical, key)       # starý inzerát je pryč -> vede nový (a jeho cena)
+                canonical = key
+            return canonical, theirs
+        return None
 
     def set_dup_of(self, source: str, external_id: str, canonical: str | None) -> None:
         self.conn.execute(
@@ -534,7 +650,7 @@ class Store:
                    AND price IS NOT NULL AND price > 0 AND area_m2 IS NOT NULL AND area_m2 > 0"""
         if in_area_only:
             sql += " AND town IS NOT NULL"
-        return self.conn.execute(sql, (kind, since)).fetchall()
+        return self.with_cluster_facts(self.conn.execute(sql, (kind, since)).fetchall())
 
     def sale_rows(self, *, kind: str, days: int = 365) -> list[sqlite3.Row]:
         """Zmizelé inzeráty (nejspíš prodané) za posledních N dní s první a poslední cenou —
@@ -544,12 +660,16 @@ class Store:
         marks = ",".join("?" * len(GONE_TRACKED_SOURCES))
         return self.conn.execute(
             f"""SELECT l.source, l.external_id, l.town, l.price,
-                       (SELECT p.price FROM price_history p WHERE p.source = l.source
-                          AND p.external_id = l.external_id AND p.price IS NOT NULL
+                       -- první cena i z dřívějšího vložení téhož inzerátu na stejném webu
+                       (SELECT p.price FROM listings m JOIN price_history p USING (source, external_id)
+                        WHERE m.source = l.source AND p.price IS NOT NULL
+                          AND (m.external_id = l.external_id OR m.dup_of = l.source || ':' || l.external_id)
                         ORDER BY p.seen_at, p.rowid LIMIT 1) AS first_price
                 FROM listings l
                 WHERE l.kind = ? AND l.gone_at >= ? AND l.dup_of IS NULL AND l.price IS NOT NULL
-                  AND l.seen_at_start = 0 AND l.source IN ({marks})""",
+                  AND l.seen_at_start = 0 AND l.source IN ({marks})
+                  AND NOT EXISTS (SELECT 1 FROM listings m WHERE m.dup_of = l.source || ':' || l.external_id
+                                    AND m.seen_at_start = 1 AND m.first_seen < l.first_seen)""",
             (kind, since, *GONE_TRACKED_SOURCES),
         ).fetchall()
 
@@ -611,6 +731,15 @@ class Store:
         row = self.conn.execute("SELECT baseline_done FROM source_health WHERE source = ?", (source,)).fetchone()
         return bool(row and row["baseline_done"])
 
+    def reset_baseline(self, source: str) -> None:
+        """Další běh zdroje se bere jako první: nové inzeráty přijdou jedním shrnutím."""
+        self.conn.execute("UPDATE source_health SET baseline_done = 0 WHERE source = ?", (source,))
+        self.conn.commit()
+
+    def has_kind(self, source: str, kind: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM listings WHERE source = ? AND kind = ? LIMIT 1",
+                                 (source, kind)).fetchone() is not None
+
     def mark_baseline_done(self, source: str) -> None:
         self._ensure_health(source)
         self.conn.execute("UPDATE source_health SET baseline_done = 1 WHERE source = ?", (source,))
@@ -665,9 +794,17 @@ class Store:
     # ------------------------------------------------------------------ #
 
     def _move_cluster_rows(self, old: str, new: str) -> None:
-        """Zpráva (notified) a oblíbená patří shluku: klíč old -> new. Když už new má vlastní
-        řádek, platí ten (u oblíbené se převezme poznámka)."""
-        if self.notified(new) is not None:
+        """Zpráva (notified) a oblíbená patří shluku: klíč old -> new. Když mají zprávu oba, platí
+        ta novější (tu cenu jsi viděl naposledy; proti starší by hned přišlo falešné 📉).
+        U oblíbené se převezme poznámka."""
+        ours, theirs = self.notified(old), self.notified(new)
+        if theirs is not None:
+            if ours is not None and ours["last_notified_at"] > theirs["last_notified_at"]:
+                self.conn.execute(
+                    """UPDATE notified SET last_notified_price = ?, score = ?, last_notified_at = ?,
+                           first_notified_at = min(first_notified_at, ?) WHERE cluster_key = ?""",
+                    (ours["last_notified_price"], ours["score"], ours["last_notified_at"],
+                     ours["first_notified_at"], new))
             self.conn.execute("DELETE FROM notified WHERE cluster_key = ?", (old,))
         else:
             self.conn.execute("UPDATE notified SET cluster_key = ? WHERE cluster_key = ?", (new, old))
@@ -679,7 +816,7 @@ class Store:
         else:
             self.conn.execute("UPDATE favorites SET cluster_key = ? WHERE cluster_key = ?", (new, old))
 
-    def merge_cluster(self, member: str, canonical: str) -> None:
+    def merge_cluster(self, member: str, canonical: str, *, commit: bool = True) -> None:
         """Nemovitost `member` (i se svými kopiemi z dalších webů) je ve skutečnosti `canonical`."""
         if member == canonical:
             return
@@ -688,7 +825,8 @@ class Store:
         self.conn.execute("UPDATE listings SET dup_of = ? WHERE source = ? AND external_id = ?",
                           (canonical, source, external_id))
         self._move_cluster_rows(member, canonical)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def reroot_cluster(self, old: str, new: str, *, keep_old: bool = True) -> None:
         """Shluk dostane nový kanonický inzerát `new` (svého člena). keep_old=True: starý zůstane
@@ -756,11 +894,82 @@ class Store:
         for name, fix in (("fix:psc-exact", self._fix_psc_exact), ("fix:bogus-prices", self._fix_bogus_prices),
                           ("fix:dedup-text", self._fix_dedup_text), ("fix:reroot-offline", self.reroot_offline_clusters),
                           ("fix:price-shown", self._fix_price_shown), ("fix:report-basis", self._fix_report_basis),
-                          ("fix:catch-up", self._fix_catch_up)):
+                          ("fix:catch-up", self._fix_catch_up), ("fix:wanted", self._fix_wanted),
+                          ("fix:other-street", self._fix_other_street), ("fix:reposts", self._fix_reposts),
+                          ("fix:gone-quiet", self._fix_gone_quiet),
+                          # medián obcí se změnil znovu: bez re-postů a novostaveb poznaných z textu nebo kopie
+                          ("fix:report-basis-2", self._fix_report_basis)):
             if name not in done:
                 fix()
                 self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (name, iso(self.now())))
                 self.conn.commit()
+
+    def _fix_wanted(self) -> None:
+        """Poptávky ("Koupím dům") uložené jako nabídky -> mimo sledované obce."""
+        for r in self.conn.execute(
+                "SELECT source, external_id, description FROM listings WHERE town IS NOT NULL").fetchall():
+            if looks_like_wanted(r["description"]):
+                key = cluster_key(r["source"], r["external_id"])
+                self.conn.execute("UPDATE listings SET dup_of = NULL WHERE dup_of = ?", (key,))
+                self.conn.execute("UPDATE listings SET town = NULL, dup_of = NULL WHERE source = ? AND external_id = ?",
+                                  (r["source"], r["external_id"]))
+
+    def _fix_other_street(self) -> None:
+        """Rozpojí "kopie", které mají v adrese jinou ulici a ne stejný text (viz flip/dedup.py).
+        Ty, které nikdy nepřišly, pošle pipeline jedním shrnutím 🔄."""
+        rows = self.conn.execute("SELECT * FROM listings WHERE dup_of IS NOT NULL AND town IS NOT NULL").fetchall()
+        unhidden = []
+        for r in rows:
+            others = [m for m in self.cluster_members(r["dup_of"])
+                      if (m["source"], m["external_id"]) != (r["source"], r["external_id"])]
+            if others and all(different_streets(r, m) and (text_similarity(r["description"], m["description"]) or 0)
+                              < TEXT_SAME for m in others):
+                self.conn.execute("UPDATE listings SET dup_of = NULL WHERE source = ? AND external_id = ?",
+                                  (r["source"], r["external_id"]))
+                unhidden.append(cluster_key(r["source"], r["external_id"]))
+        if unhidden:
+            log.info("Rozpojeno %d falešných kopií (jiná ulice v adrese)", len(unhidden))
+            self._add_unhidden(unhidden)
+            self._fix_catch_up()
+
+    def _fix_reposts(self) -> None:
+        """Spojí uložené inzeráty, které jsou tatáž nemovitost: znovu vložené na stejném webu a kopie
+        z jiných webů, které se při prvním uložení ještě poznat nedaly (chyběla cena nebo popis).
+        Potichu: co už přišlo, zůstává oznámené s naposledy poslanou cenou."""
+        groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
+        for r in self.conn.execute("SELECT * FROM listings WHERE town IS NOT NULL ORDER BY first_seen, rowid"):
+            groups.setdefault((r["town"], r["kind"]), []).append(r)
+        merged = 0
+        for rows in groups.values():
+            root = {cluster_key(r["source"], r["external_id"]): r["dup_of"] or cluster_key(r["source"], r["external_id"])
+                    for r in rows}
+            members: dict[str, list[sqlite3.Row]] = {}
+            for r in rows:
+                members.setdefault(root[cluster_key(r["source"], r["external_id"])], []).append(r)
+            for i, row in enumerate(rows):
+                key = cluster_key(row["source"], row["external_id"])
+                matches = [c for c in rows[:i] if root[cluster_key(c["source"], c["external_id"])] != root[key]
+                           and same_property(row, c)]
+                for cand in sorted(matches, key=lambda c: match_rank(row, c), reverse=True):
+                    ours, theirs = root[key], root[cluster_key(cand["source"], cand["external_id"])]
+                    if ours == theirs or not clusters_fit(members[ours], members[theirs]):
+                        continue
+                    self.merge_cluster(ours, theirs, commit=False)
+                    for m in members[ours]:
+                        root[cluster_key(m["source"], m["external_id"])] = theirs
+                    members[theirs] += members.pop(ours)
+                    merged += 1
+        self.conn.commit()
+        if merged:
+            log.info("Spojeno %d znovu vložených nebo nerozpoznaných kopií inzerátů", merged)
+        self.reroot_offline_clusters()
+
+    def _fix_gone_quiet(self) -> None:
+        """Realingo (jeden okres nad strop stránek) a Reality Šumperk (nefunkční stránka domů) od
+        října nepoznaly zmizelé inzeráty. Teď se označí naráz; o dávno zmizelých zprávy nechodí."""
+        for source in ("realingo", "reality_sumperk"):
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                              (f"gone_quiet:{source}", iso(self.now() - timedelta(hours=GONE_AFTER_HOURS))))
 
     def _fix_psc_exact(self) -> None:
         """Bazoš a Realingo: obec jen podle PŘESNÉHO PSČ. Dřív stačily první 3 číslice, a tak se

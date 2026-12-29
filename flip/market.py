@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from flip.model import Listing
-from flip.text import condition_from_text
+from flip.text import condition_from_text, is_new_build_text
 from flip.towns import normalize, okres_of
 
 RENOVATED_CONDITIONS = {"Po rekonstrukci", "Novostavba", "Velmi dobrý"}
@@ -69,8 +69,11 @@ LEVEL_PRIOR_N = 3                 # s méně se její pár inzerátů mísí s h
 OUTLIER_RANGE = (0.25, 4.0)       # srovnatelný mimo 0,25–4× hladiny své obce = chyba (cena v EUR, překlep)
 
 
-def is_new_build(building_condition: str | None) -> bool:
-    return building_condition in NEW_BUILD_CONDITIONS
+def is_new_build(building_condition: str | None, description: str | None = None) -> bool:
+    """Novostavba nebo projekt. Realingo a Bazoš stav neuvádějí -> pozná se z popisu."""
+    if building_condition:
+        return building_condition in NEW_BUILD_CONDITIONS
+    return is_new_build_text(description)
 
 
 def text_fingerprint(description: str | None) -> str | None:
@@ -152,7 +155,7 @@ class MarketData:
     def __init__(self, rows: list[sqlite3.Row], *, now: datetime | None = None,
                  sales: list[sqlite3.Row] | None = None) -> None:
         now = now or datetime.now(timezone.utc)
-        usable = [r for r in rows if not is_new_build(r["building_condition"])
+        usable = [r for r in rows if not is_new_build(r["building_condition"], r["description"])
                   and SANE_PPM2[0] <= r["price"] / r["area_m2"] <= SANE_PPM2[1]]
         groups: dict[str, str] = {}
         for r in usable:
@@ -360,7 +363,7 @@ def town_averages(rows: list[sqlite3.Row], *, min_n: int = 3) -> list[TownAverag
     Rozdíl "hotové" vs "k rekonstrukci" je hrubý odhad prostoru pro flip."""
     groups: dict[tuple[str, str], list[sqlite3.Row]] = {}
     for r in rows:
-        if r["town"] and r["price"] and r["area_m2"] and not is_new_build(r["building_condition"]):
+        if r["town"] and r["price"] and r["area_m2"] and not is_new_build(r["building_condition"], r["description"]):
             ppm2 = r["price"] / r["area_m2"]
             if SANE_PPM2[0] <= ppm2 <= SANE_PPM2[1]:
                 groups.setdefault((r["town"], r["kind"]), []).append(r)

@@ -18,7 +18,7 @@ from flip.scoring import score_listing
 from flip.sources import bazos, realingo
 from flip.store import Store
 
-from tests.helpers import config, make
+from tests.helpers import config, make, steady_watching
 from tests.test_pipeline import CapturingNotifier
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -278,6 +278,7 @@ class FixupTests(unittest.TestCase):
 
 class PipelineDecemberTests(unittest.TestCase):
     def setUp(self):
+        steady_watching(self)
         self.store = Store(":memory:")
         self.cfg = config(min_comps=3)
         self.notifier = CapturingNotifier()

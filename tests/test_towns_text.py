@@ -68,8 +68,10 @@ class TextTests(unittest.TestCase):
         self.assertEqual(condition_from_text("Dům v původním stavu"), "original")
         self.assertEqual(condition_from_text("Byt po kompletní rekonstrukci"), "renovated")
         self.assertIsNone(condition_from_text("Prodej bytu 2+1 v klidné části"))
-        # koupelna k rekonstrukci přebije "po částečné rekonstrukci"
-        self.assertEqual(condition_from_text("Po částečné rekonstrukci, koupelna k rekonstrukci"), "needs_reno")
+        # stav celého bytu, ne jedné místnosti ani vedlejší stavby
+        self.assertEqual(condition_from_text("Byt po rekonstrukci, koupelna k rekonstrukci"), "renovated")
+        self.assertEqual(condition_from_text("Dům určený ke kompletní rekonstrukci"), "needs_reno")
+        self.assertIsNone(condition_from_text("V roce 2010 došlo ke kompletní rekonstrukci střechy"))
 
     def test_risks(self):
         self.assertIn("share", risks("Prodej spoluvlastnického podílu 1/2 na domě"))

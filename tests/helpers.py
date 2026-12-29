@@ -1,3 +1,5 @@
+from unittest import mock
+
 from flip.config import FlipConfig
 from flip.model import Listing
 
@@ -15,3 +17,11 @@ def config(**kw) -> FlipConfig:
     base = dict(dry_run=True, min_comps=3)
     base.update(kw)
     return FlipConfig(**base)
+
+
+def steady_watching(case) -> None:
+    """Test skáče o dny dopředu bez běhů mezi tím, ale myslí se, že scraper celou dobu běžel —
+    pauza se tedy nemá brát jako výpadek zdroje (ten má vlastní testy v test_outage.py)."""
+    patcher = mock.patch("flip.store.OUTAGE_HOURS", 10**6)
+    patcher.start()
+    case.addCleanup(patcher.stop)

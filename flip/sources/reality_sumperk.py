@@ -6,7 +6,9 @@ Ověřeno živě (2026-07-24) pro byty:
   * `?sortBy=1` na kategorii řazení NEMĚNÍ -> neřadí se, prochází se strop stránek,
   * karta má zkrácený popis, plný je v <meta property="og:description"> detailu.
 
-⚠️ NEOVĚŘENO: kategorie domů /prodej/domy/ (předpokládá se stejná HTML struktura).
+Domy jsou v jedné kategorii /prodej/rodinne-domy/ (stejná HTML struktura jako byty), proto smí mít
+víc stran než jedna dispozice bytů. Když některá kategorie selže, neposuzuje se u jejího typu,
+co z webu zmizelo; druhý typ to neovlivní.
 `python main.py check` ukáže, jestli vrací inzeráty; cesta je v selectors/reality_sumperk.json.
 """
 
@@ -33,6 +35,7 @@ name = "reality_sumperk"
 
 _SELECTORS_PATH = Path(__file__).parent / "selectors" / "reality_sumperk.json"
 _ID_RE = re.compile(r"-(\d+)\.html$")
+HOUSE_PAGES_FACTOR = 3        # domy jsou jedna kategorie, byty osm -> dům smí mít víc stran
 
 
 def load_selectors() -> dict[str, Any]:
@@ -96,7 +99,7 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
     out: list[Listing] = []
     raw_count = 0
     base = selectors["base_url"]
-    full_scan = True        # False = některá kategorie nedošla na konec (strop stránek / chyba)
+    not_full: set[str] = set()      # typy, u kterých některá kategorie nedošla na konec (strop stránek / chyba)
 
     categories: list[tuple[str, str, str | None]] = []   # (kind, path, layout)
     if cfg.include_flats:
@@ -107,11 +110,13 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
         for kind, path, layout in categories:
             seen_on_previous: set[str] = set()
-            for page in range(1, cfg.reality_sumperk_max_pages + 1):
+            for page in range(1, cfg.reality_sumperk_max_pages * (1 if layout else HOUSE_PAGES_FACTOR) + 1):
                 url = base + path + (f'?{selectors["page_query_param"]}={page}' if page > 1 else "")
                 resp = polite_get(client, url, **kw)
                 if resp is None:
-                    full_scan = False
+                    not_full.add(kind)
+                    if page == 1:
+                        log.warning("reality-sumperk.cz: kategorie %s nejde načíst", path)
                     break
                 items = parse_page(resp.text, selectors)
                 if not items:
@@ -132,7 +137,7 @@ def fetch_listings(cfg: FlipConfig, known_ids: set[str], refresh_ids: set[str] =
                             lst.detail_fetched = True
                     out.append(lst)
             else:
-                full_scan = False
+                not_full.add(kind)
 
     log.info("reality-sumperk.cz: %d inzerátů ve sledovaných obcích (z %d prošlých)", len(out), raw_count)
-    return FetchResult(out, raw_count, full_scan=full_scan)
+    return FetchResult(out, raw_count, full_scan=not not_full, full_kinds={k for k, _, _ in categories} - not_full)

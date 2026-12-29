@@ -30,7 +30,7 @@ from datetime import datetime, timedelta
 
 from flip.config import FlipConfig
 from flip.market import TownAverage, town_averages
-from flip.model import price_steps
+from flip.model import chain_history, price_steps
 from flip.notifier import Notifier, short_date
 from flip.store import GONE_TRACKED_SOURCES, Store, iso
 
@@ -143,8 +143,12 @@ def market_speed(store: Store, since: datetime) -> list[TownSpeed]:
     for h in store.conn.execute("SELECT source, external_id, price, seen_at FROM price_history ORDER BY seen_at, rowid"):
         history.setdefault((h["source"], h["external_id"]), []).append((h["price"], h["seen_at"]))
     cut_clusters: set[str] = set()
+    clusters: dict[str, list] = {}
     for r in rows:
-        steps = price_steps(history.get((r["source"], r["external_id"]), []))
+        clusters.setdefault(r["dup_of"] or f'{r["source"]}:{r["external_id"]}', []).append(r)
+    for r in rows:
+        members = clusters[r["dup_of"] or f'{r["source"]}:{r["external_id"]}']
+        steps = price_steps(chain_history(r, members, lambda s, i: history.get((s, i), [])))
         if any(seen >= since_iso and b < a for (a, _), (b, seen) in zip(steps, steps[1:])):
             cluster = r["dup_of"] or f'{r["source"]}:{r["external_id"]}'
             if cluster not in cut_clusters:
@@ -152,13 +156,14 @@ def market_speed(store: Store, since: datetime) -> list[TownSpeed]:
                 get(r).cuts += 1
         if r["dup_of"]:
             continue                              # nové / zmizelé počítat za nemovitost jednou
-        if r["first_seen"] >= since_iso and not r["seen_at_start"]:
+        earliest = min(members, key=lambda m: m["first_seen"])     # i dřívější vložení téhož inzerátu
+        if earliest["first_seen"] >= since_iso and not earliest["seen_at_start"]:
             get(r).new += 1
         if r["gone_at"] and r["source"] in GONE_TRACKED_SOURCES:
             if r["gone_at"] >= since_iso:
                 get(r).gone += 1
-            if r["gone_at"] >= days_iso and not r["seen_at_start"]:
-                days = (datetime.fromisoformat(r["gone_at"]) - datetime.fromisoformat(r["first_seen"])).days
+            if r["gone_at"] >= days_iso and not earliest["seen_at_start"]:
+                days = (datetime.fromisoformat(r["gone_at"]) - datetime.fromisoformat(earliest["first_seen"])).days
                 get(r).gone_days.append(max(0, days))
     return sorted((s for s in speeds.values() if s.new or s.gone or s.cuts or s.typical_days),
                   key=lambda s: (s.kind, -(s.new + s.gone + s.cuts), s.town))
@@ -191,7 +196,9 @@ def score_check(store: Store, cfg: FlipConfig) -> str | None:
     zpráva (zmizelé za posledních 90 dní, aspoň 3 v každé skupině)."""
     since = iso(store.now() - timedelta(days=SPEED_DAYS_WINDOW))
     rows = store.conn.execute(
-        """SELECT l.first_seen, l.gone_at, n.score FROM notified n
+        """SELECT (SELECT MIN(m.first_seen) FROM listings m WHERE m.dup_of = n.cluster_key
+                          OR m.source || ':' || m.external_id = n.cluster_key) AS first_seen,
+                  l.gone_at, n.score FROM notified n
            JOIN listings l ON l.source || ':' || l.external_id = n.cluster_key
            WHERE l.gone_at >= ? AND l.seen_at_start = 0 AND n.score IS NOT NULL""", (since,)).fetchall()
     hot, rest = [], []
