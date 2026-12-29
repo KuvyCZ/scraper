@@ -18,9 +18,15 @@ Change the list with `BAZOS_PSC` in `.env` (see `.env.example`).
 - **🏠 Every new listing** in your towns up to the budget (default 5 M Kč), with its score.
 - **💸 Pricier places too**, when their price per m² is at least 20 % below the town's typical
   price (`OVER_BUDGET_DISCOUNT_PCT`; 0 = stick to the budget).
-- **🔥** for strong ones: score ≥ 65, or an estimated flip margin ≥ 20 %.
+- **🔥** for strong ones: score ≥ 65, or an estimated flip margin ≥ 20 %. Never when the app's own
+  flip estimate is a loss.
 - **📉 Price drop** when a listing you've already seen gets ≥ 3 % cheaper, including when the
   same property shows up cheaper on another site.
+- **🔁 Ads deleted and posted again** (sellers do this to look new, often with a lower price) are
+  recognised by their text, size, layout and street. You don't get them again as new: the price story
+  continues, a lower price comes as 📉, and the message says how many times the ad was re-posted and
+  since when. In November and December 2026 about 480 of 1,477 messages were such repeats.
+- **🔁 Back online** when a listing you were told is gone returns: the sale probably fell through.
 - **First run:** instead of 50+ messages you get one summary with the top 10 (🔥 ones also in full).
 - **Realingo hides the price of a new listing for about 2 days.** Its listings without a price wait
   up to 3 days for it, so you get them once, with the price. A listing you did get without a price
@@ -30,7 +36,8 @@ Change the list with `BAZOS_PSC` in `.env` (see `.env.example`).
   Made-up prices like 1 234 567 or 13 987 654 Kč and prices in euro count as "price on request".
 - **⚠️ A warning** if a site fails 3 runs in a row (sent once, not every run). A run that reads the
   site but can't save its listings counts as failed too, and so does a site that saves nothing for a
-  day. `/status` shows how many listings each site gave in the last 24 hours.
+  day. `/status` shows how many listings each site gave in the last 24 hours. You also get one warning
+  when a site sends flats but no houses at all for 2 days (or the other way round).
 - **🔄 One summary after a break:** when a site comes back after 2+ days without data (an error, or
   the NAS was off), you get one message with the best new listings and biggest price drops instead of
   one for each. When more than 8 listings you were sent disappear at once, that's one message too.
@@ -44,7 +51,8 @@ Change the list with `BAZOS_PSC` in `.env` (see `.env.example`).
 The same property listed on several sites is sent **once**, with "also on …" links. Similar size
 and price alone are not enough: when both ads have a description, the texts must not be completely
 different unless they name the same street (in December 2026, 249 different flats had been merged
-this way and never sent). When the site of the first ad drops it but the copy is still online
+this way and never sent), and when the two addresses name different streets the text has to be the same.
+What one site leaves out (condition, size) is filled in from the copy on another site. When the site of the first ad drops it but the copy is still online
 elsewhere, the copy takes over under the same `#number`.
 
 Example:
@@ -84,7 +92,9 @@ Example:
 - **Missing data is never guessed.** That signal is skipped and its weight goes to the others.
 - **Serious risks halve the score and never get 🔥:** only a share of the property (podíl), an
   auction, or an attic space. They are still shown in the message, together with co-op flats,
-  sitting tenants and easements.
+  sitting tenants and easements. A house that has an attic, or a flat with a share of the shared
+  garden or land, is not a risk.
+- **"Wanted to buy" ads** ("Koupím dům…") are left out.
 - **Excluded entirely:** small cabins (chata), new builds and projects (`SKIP_NEW_BUILDS=false`
   sends them again), plots.
 - **Chalupy** are included but tagged, so you check they're livable year-round.
@@ -154,9 +164,10 @@ Every listing has a short number (`#1234`) in messages, `/drops`, `/stale`, `/be
 
 ### What the history is used for
 
-- **Gone listings.** Sreality (and Realingo / reality-sumperk.cz when they read their whole
-  offer) see every listing on each run. A listing missing for 2+ days is marked *gone*:
-  most likely sold or withdrawn. Bazoš can't tell this, it only reads the newest pages.
+- **Gone listings.** Sreality, Realingo and reality-sumperk.cz see (nearly) every listing on each
+  run. A listing missing for 2+ days is marked *gone*: most likely sold or withdrawn. Realingo stops
+  after `REALINGO_MAX_PAGES` pages per okres, cheapest first, so there only listings below the
+  last price it read are judged. Bazoš can't tell this, it only reads the newest pages.
 - **Price story** in every message: `3.79M → 3.55M → 3.45M in 18 days (2 cuts, −9 %)`.
   Listings that were already online when watching started say "online 28+ days".
 - **🏁 Gone note**: when a listing you were sent (or a favourite) disappears and isn't on another
@@ -184,7 +195,7 @@ fetches new listings and is quick.
 
 ## After deploying: please run `check`
 
-House categories on Realingo, Bazoš and reality-sumperk.cz could **not be verified live**
+House categories on Realingo and Bazoš could **not be verified live**
 when this was written (flats were verified earlier). `python main.py check` shows, per site, how
 many flats and houses it found and in which towns. If one says *"no houses at all"*, fix the
 path in `flip/sources/selectors/*.json`; no code change is needed. Realingo also logs any

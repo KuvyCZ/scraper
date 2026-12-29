@@ -20,7 +20,7 @@ from typing import Any
 
 from flip.config import FlipConfig
 from flip.export import days_online, listing_status
-from flip.model import price_steps
+from flip.model import chain_history, price_steps
 from flip.notifier import Notifier, czk, describe_kind, e, link, money_short, short_date
 from flip.sources import DISPLAY_NAMES
 from flip.store import Store, iso
@@ -68,13 +68,16 @@ def _items(store: Store, cfg: FlipConfig) -> list[Item]:
     for r in rows:
         if cfg.wants_kind(r["kind"]):
             clusters.setdefault(r["dup_of"] or f'{r["source"]}:{r["external_id"]}', []).append(r)
-    out = []
+    out, now = [], store.now()
     for members in clusters.values():
-        best = max(members, key=lambda m: (len(price_steps(history.get((m["source"], m["external_id"]), []))),
-                                           m["dup_of"] is None))
+        steps = {(m["source"], m["external_id"]): price_steps(
+            chain_history(m, members, lambda s, i: history.get((s, i), []))) for m in members}
+        # inzerát, který je online (ne jeho smazaná dřívější verze), s nejdelší historií cen
+        best = max(members, key=lambda m: (listing_status(m, now) == "online",
+                                           len(steps[m["source"], m["external_id"]]), m["dup_of"] is None))
         earliest = min(members, key=lambda m: m["first_seen"])
         canonical = next((m for m in members if m["dup_of"] is None), members[0])
-        out.append(Item(best, price_steps(history.get((best["source"], best["external_id"]), [])),
+        out.append(Item(best, steps[best["source"], best["external_id"]],
                         earliest["first_seen"], bool(earliest["seen_at_start"]), canonical["code"]))
     return out
 

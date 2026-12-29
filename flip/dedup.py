@@ -5,6 +5,9 @@ Duplicita = stejný typ (byt/dům) AND stejná obec AND cena do 2 % AND plocha d
 dispozice, pokud ji znají obě strany. Bez plochy jen se stejným textem popisu (viz
 níž) — dva různé byty v Šumperku za stejnou cenu jsou běžné, falešná shoda by schovala nabídku.
 
+Když adresy uvádějí každá JINOU ulici, musí být stejný text (Realingo u části inzerátů popis
+nedá a dva byty za stejnou cenu ve dvou ulicích se spojily).
+
 Větší rozdíl ceny (do 15 %) projde, jen když obě nabídky uvádějí STEJNOU ULICI
 (Sreality, Realingo v adrese; Bazoš jen v textu "na ul. Zábřežská") a u bytů obě
 znají a shodují se v dispozici. Právě tak se pozná "stejný byt je jinde levnější"
@@ -19,13 +22,27 @@ nabídku. Proto:
   * popisy z velké části stejné (aspoň 60 % pětic slov = stejný text na dvou webech)
     -> stejná nemovitost i s rozdílem ceny do 15 %, nebo když jedna z nich plochu
     neuvádí (Bazoš ji v textu často nemá) a ceny se liší nejvýš o 2 %.
+
+ZNOVU VLOŽENÝ INZERÁT (is_repost): prodejci inzerát smažou a vloží znovu, často levněji.
+Pro web je to nové číslo, pro nás to byla nová nemovitost: od 4. 11. do 29. 12. 2026 to bylo
+~480 z 1 477 zpráv, jeden dům v Prostějově přišel 31×. Ztratila se tím i historie ceny (dům ve
+Šternberku 9,8 -> 6,9 mil. bez jediného 📉) a "zmizel, nejspíš prodaný" bylo někdy jen
+přeložení. Na STEJNÉM webu je to tatáž nemovitost, jen když:
+  * text je z aspoň 80 % stejný (bez plochy nebo ceny z 95 %), sedí plocha, dispozice i ulice,
+    cena se liší nejvýš o 35 % a není to novostavba (developer má stejný text u všech bytů);
+  * starý inzerát už na webu nebyl, když se objevil nový. Dva stejné texty online naráz jsou dva
+    byty — kromě Realinga, které ukazuje tentýž byt od dvou realitek, a domů se stejným
+    pozemkem (pak ale musí přesně sedět i cena a plocha).
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from datetime import datetime, timedelta
+from functools import lru_cache
+from typing import Any, Iterable, Mapping
 
+from flip.market import is_new_build
 from flip.model import Listing
 from flip.towns import _PSC_RE, TOWNS, match_town, normalize
 
@@ -39,6 +56,14 @@ SHINGLE = 5                    # text se srovnává po pěticích slov
 MIN_WORDS = 30                 # kratší popis na srovnání textu nestačí
 TEXT_DIFFERENT = 0.10          # pod tolik společných pětic = jiný popis
 TEXT_SAME = 0.60               # od tolika = stejný text (stejný inzerát na dvou webech)
+REPOST_MIN_WORDS = 10          # znovu vložený: i krátký popis z Bazoše, ale skoro celý stejný
+REPOST_TEXT = 0.80
+REPOST_TEXT_NO_FACTS = 0.95    # chybí plocha nebo cena -> text musí sedět skoro přesně
+REPOST_PRICE_TOLERANCE = 0.35  # prodejce při novém vložení často zlevní víc naráz
+REPOST_AREA_TOLERANCE = {"byt": 1.0, "dum": 3.0}
+COPY_MAX_GAP = timedelta(days=3)     # kopie na jiném webu se objeví, dokud je první ještě online
+SAME_TIME = timedelta(minutes=20)   # běh ukládá inzeráty několik minut -> menší překryv nic neznamená
+TWIN_SOURCES = {"realingo"}    # agregátor: tentýž byt od dvou realitek naráz
 
 _LOCALITY_SPLIT_RE = re.compile(r",|\s[-–]\s")
 _TOWN_NAMES = sorted({normalize(t) for t in TOWNS}, key=len, reverse=True)
@@ -97,22 +122,97 @@ def _stem(name: str) -> str:
     return " ".join(w[:-2] if len(w) >= 5 else w for w in re.findall(r"[a-z]+|\d+", name))
 
 
-def street_stems(locality: str | None, description: str | None) -> set[str]:
-    return {_stem(s) for s in streets(locality) | text_streets(description)} - {""}
+@lru_cache(maxsize=2000)
+def street_stems(locality: str | None, description: str | None) -> frozenset[str]:
+    return frozenset({_stem(s) for s in streets(locality) | text_streets(description)} - {""})
 
 
 def _words(text: str | None) -> list[str]:
     return re.findall(r"[a-z0-9]+", normalize(text or ""))
 
 
-def text_similarity(a: str | None, b: str | None) -> float | None:
+def text_similarity(a: str | None, b: str | None, min_words: int = MIN_WORDS) -> float | None:
     """Podíl společných pětic slov (vůči kratšímu popisu); None = některý popis je moc krátký."""
-    wa, wb = _words(a), _words(b)
-    if len(wa) < MIN_WORDS or len(wb) < MIN_WORDS:
+    (na, sa), (nb, sb) = _shingles(a or ""), _shingles(b or "")
+    if na < min_words or nb < min_words:
         return None
-    sa = {" ".join(wa[i:i + SHINGLE]) for i in range(len(wa) - SHINGLE + 1)}
-    sb = {" ".join(wb[i:i + SHINGLE]) for i in range(len(wb) - SHINGLE + 1)}
     return len(sa & sb) / min(len(sa), len(sb))
+
+
+@lru_cache(maxsize=2000)
+def _shingles(text: str) -> tuple[int, frozenset[int]]:
+    """(počet slov, pětice slov jako hashe) — nový inzerát se srovnává se stovkami stejných textů."""
+    w = _words(text)
+    return len(w), frozenset(hash(" ".join(w[i:i + SHINGLE])) for i in range(len(w) - SHINGLE + 1))
+
+
+def _seen(value: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def online_together(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Byly oba inzeráty (řádky z DB) na webu naráz? Neznámý čas = ano (opatrně)."""
+    first, second = sorted((a, b), key=lambda r: r["first_seen"] or "")
+    gone, came = _seen(first["last_seen"]), _seen(second["first_seen"])
+    return gone is None or came is None or gone > came - SAME_TIME
+
+
+def is_repost(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Jsou `a` a `b` (řádky z DB, stejný web) jedna nemovitost vložená znovu? Viz popis nahoře."""
+    if a["source"] != b["source"] or a["kind"] != b["kind"] or not a["town"] or a["town"] != b["town"]:
+        return False
+    if a["kind"] == "byt" and a["subtype"] and b["subtype"] and a["subtype"] != b["subtype"]:
+        return False
+    area_known, price_known = bool(a["area_m2"] and b["area_m2"]), bool(a["price"] and b["price"])
+    area_gap = abs(a["area_m2"] - b["area_m2"]) if area_known else None
+    if area_known and area_gap > REPOST_AREA_TOLERANCE[a["kind"]]:
+        return False
+    price_gap = abs(a["price"] - b["price"]) / max(a["price"], b["price"]) if price_known else None
+    if price_known and price_gap > REPOST_PRICE_TOLERANCE:
+        return False
+    together = online_together(a, b)
+    twins = a["source"] in TWIN_SOURCES or (a["kind"] == "dum" and a["land_m2"] and a["land_m2"] == b["land_m2"])
+    if together and not (twins and area_known and price_known and area_gap <= 0.5 and price_gap <= 0.001):
+        return False
+    sim = text_similarity(a["description"], b["description"], REPOST_MIN_WORDS)
+    if sim is None or sim < (REPOST_TEXT if area_known and price_known and not together else REPOST_TEXT_NO_FACTS):
+        return False
+    if any(is_new_build(r["building_condition"], r["description"]) for r in (a, b)):
+        return False
+    sa, sb = (street_stems(r["locality"], r["description"]) for r in (a, b))
+    return not (sa and sb) or bool(sa & sb)
+
+
+def same_property(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    if a["source"] == b["source"]:
+        return is_repost(a, b)
+    if not is_duplicate(a, b):
+        return False
+    # Kopie na jiném webu bývá online ve stejnou dobu. S odstupem je podobný byt ve stejné ulici
+    # nejspíš jiný byt, ledaže má stejný text.
+    first, second = sorted((a, b), key=lambda r: r["first_seen"] or "")
+    gone, came = _seen(first["last_seen"]), _seen(second["first_seen"])
+    if gone and came and came - gone > COPY_MAX_GAP:
+        sim = text_similarity(a["description"], b["description"], REPOST_MIN_WORDS)
+        return sim is not None and sim >= TEXT_SAME
+    return True
+
+
+def different_streets(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Obě adresy uvádějí ulici a každá jinou."""
+    sa, sb = street_stems(_field(a, "locality"), None), street_stems(_field(b, "locality"), None)
+    return bool(sa and sb) and not sa & sb
+
+
+def clusters_fit(ours: Iterable[Mapping[str, Any]], theirs: Iterable[Mapping[str, Any]]) -> bool:
+    """Smí se dva shluky spojit? Ne, když by v nich byly dva inzeráty jednoho webu online naráz
+    (= dvě různé nemovitosti), ledaže jsou to Realingo dvojčata."""
+    theirs = list(theirs)
+    return all(x["source"] != y["source"] or not online_together(x, y) or is_repost(x, y)
+               for x in ours for y in theirs)
 
 
 def is_duplicate(lst: Listing | Mapping[str, Any], other: Mapping[str, Any]) -> bool:
@@ -144,10 +244,13 @@ def is_duplicate(lst: Listing | Mapping[str, Any], other: Mapping[str, Any]) -> 
                        & street_stems(_field(other, "locality"), _field(other, "description")))
     if sim is not None and sim < TEXT_DIFFERENT and not same_street:
         return False                       # úplně jiný popis a nic nenaznačuje stejnou adresu
+    if (sim is None or sim < TEXT_SAME) and different_streets(lst, other):
+        return False                       # v adrese má každý jinou ulici (Želatovská x Fügnerova)
     if not (area and other_area):
         # bez plochy jen stejný text a skoro stejná cena
         return sim is not None and sim >= TEXT_SAME and gap <= PRICE_TOLERANCE
     if gap <= PRICE_TOLERANCE:
         return True
     layout_ok = get("kind") != "byt" or bool(subtype and other_subtype and subtype == other_subtype)
-    return (same_street and layout_ok) or (sim is not None and sim >= TEXT_SAME)
+    same_place = same_street and layout_ok and (sim is None or sim >= TEXT_DIFFERENT)
+    return same_place or (sim is not None and sim >= TEXT_SAME)

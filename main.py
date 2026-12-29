@@ -67,6 +67,8 @@ def run_forever(cfg: FlipConfig, notifier: Notifier) -> None:
     insights.register(bot)          # /drops, /stale
     lookup.register(bot)            # /find, /fav, /unfav, /favs, /best, tlačítko ⭐ Save
     export.announce_update(cfg, notifier)
+    with Store(cfg.db_path):        # jednorázové opravy dat po aktualizaci, dřív než do DB sáhne i bot
+        pass
     bot.start_background()          # odpovídá do pár sekund, i během dlouhého běhu zdroje
     log.info("Startuji | zdroje=%s | obce=%s | rozpočet=%s | dry_run=%s",
              sources, watched_towns(), czk(cfg.price_max), cfg.dry_run)

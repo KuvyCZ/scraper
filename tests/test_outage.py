@@ -170,6 +170,10 @@ class RecoveryTests(OutageCase):
 
 
 class GoneDigestTests(OutageCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg.include_houses = False              # jen byty -> žádné varování, že chybí domy
+
     def test_many_gone_at_once_is_one_message(self):
         everything = self.listings(40)
         self.run_source(everything)

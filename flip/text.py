@@ -7,6 +7,7 @@ pravděpodobnostní ("pravděpodobně před rekonstrukcí") — popis píše pro
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from flip.towns import normalize
 
@@ -16,39 +17,74 @@ def _norm_all(items: list[str]) -> tuple[str, ...]:
 
 
 # --- stav --- #
-NEEDS_RENO_KW = _norm_all([
-    "k rekonstrukci", "nutná rekonstrukce", "před rekonstrukcí", "vyžaduje rekonstrukci",
-    "určeno k rekonstrukci", "k celkové rekonstrukci", "nutnost rekonstrukce",
-    "holobyt", "původní bytové jádro", "umakartové jádro", "k demolici", "ke zbourání",
-    "nutné opravy", "vyžaduje opravy", "horší technický stav", "špatný technický stav",
-    "zchátralý", "vhodný k rekonstrukci", "vhodné k rekonstrukci",
-])
+# Pravidla jsou odladěná na 2 600 inzerátech ze Sreality, kde je vedle popisu i strukturovaný stav
+# (prosinec 2026; půlka na ladění, čísla z druhé půlky). Seznam frází znal "k rekonstrukci", ale ne
+# "KE KOMPLETNÍ rekonstrukci" (nejsilnější signál v datech): našel 45 % domů a bytů k opravě,
+# teď 62 %, hotových 39 % -> 55 %, se stejným podílem omylů (~9 % a ~16 %).
+_HOW = r"(?:(?:nutne|celkove|kompletni|uplne|generalni|totalni|zasadni|rozsahle|vyrazne|velmi|vetsi|nasledne|vlastni|dalsi|planovane) ){0,3}"
+_NEEDS_RENO_RE = re.compile(
+    rf"\b(?:ke? {_HOW}(?:rekonstrukci|prestavbe|renovaci|demolici|zbourani|odstraneni)"
+    r"|(?:urcen\w*|ceka) na (?:\w+ ){0,2}(?:rekonstrukci|opravu|demolici)"
+    r"|pred (?:(?:celkovou|kompletni|nutnou|planovanou|generalni) )?rekonstrukci"
+    r"|(?:nutna|nutnost|potreba|vyzaduje|vyzadujici|vyzaduji|potrebuje) (?:\w+ ){0,2}(?:rekonstrukc|renovac|oprav)\w*"
+    r"|(?:spatn|horsi|havarijni|dezolatni|zchatral)\w*(?: technick\w*)? stav\w*|zchatral\w*|neobyvateln\w*|holobyt"
+    r"|umakartov\w* (?:jadr|koupeln)\w*|puvodni bytove jadro|puvodnim bytovym jadrem)\b")
+# "v roce 2010 došlo ke kompletní rekonstrukci", "není potřeba oprav", "garáž k rekonstrukci"
+_NOT_WHOLE_BEFORE_RE = re.compile(
+    r"(?:doslo|dochaz\w+|pristoup\w+|dojde|dojit)\W+(?:\w+\W+){0,4}$"
+    r"|(?:neni|nejsou|bez|nevyzaduje|odpada|zadna|nemusi\w*)\W+(?:\w+\W+){0,4}$"
+    r"|(?:garaz|kuln\w+|stodol\w*|chatk\w*|hospodarsk\w+ \w+|koupeln\w*|kuchyn\w*|puda|pudy|sklep\w*|bazen|balkon"
+    r"|pudni prostor\w*)\W+(?:\w+\W+){0,2}$")
+_NOT_WHOLE_AFTER_RE = re.compile(r"^\W*(?:\w+\W+){0,3}?doslo")
+_RENOVATED_RE = re.compile(
+    r"\bpo (?:\w+ ){0,2}rekonstrukci\b"
+    r"|\b(?:kompletne|celkove|nove|cerstve|castecne|vkusne|zcela|kvalitne|nakladne|nadherne|krasne|stylove|moderne)"
+    r" (?:z)?rekonstruovan\w*"
+    r"|\b(?:byt|dum|jednotka|nemovitost|interier)\b(?:\W+\w+){0,6}\W+pros(?:el|la|lo)\W+(?:\w+\W+){0,3}?"
+    r"(?:kompletni|celkovou|rozsahlou|generalni|nakladnou|peclivou|citlivou|zdarilou)\W+(?:\w+\W+){0,2}?rekonstrukci"
+    r"|\bzrekonstruovano\b|\bnova kuchynska linka\b|\bluxusni|\bdesignov|\bnovostavb|\bna klic\b")
 ORIGINAL_STATE_KW = _norm_all([
     "původní stav", "původním stavu", "původní zachovalý", "k modernizaci",
     "vhodný k úpravám", "stav před modernizací", "částečné rekonstrukci", "částečná rekonstrukce",
 ])
-RENOVATED_KW = _norm_all([
-    "po rekonstrukci", "po kompletní rekonstrukci", "nově zrekonstruovan", "kompletně zrekonstruovan",
-    "novostavba", "zrekonstruováno", "nová kuchyňská linka", "luxusní", "designov", "na klíč",
-])
+# Novostavba / developerský projekt z textu (Realingo a Bazoš stav neuvádějí).
+_NEW_BUILD_RE = re.compile(
+    r"klientsk\w+ zmen|\bv novostavbe\b|\b(?:je|jsou|aktualne|jednotka) ve vystavbe\b|\bprojektu? rezidence\b|\bnovy (?:moderni )?byt\b"
+    r"|developersk\w+ projekt|(?:dokonceni|zahajeni) (?:\w+ ){0,2}(?:vystavby|stavby|projektu)|\bnovostavb\w+ (?:rodinn|bytov|radov|dvojdom)"
+    r"|(?:prodej|nabiz\w+|prodeji) (?:\w+ ){0,3}novostavb")
 
 # --- motivace prodejce --- #
 MOTIVATED_KW = _norm_all([
     "dědictví", "z pozůstalosti", "po zesnul", "nutný prodej", "nutno prodat", "rychlé jednání",
-    "při rychlém jednání", "sleva při rychl", "stěhování do zahraničí", "spěchá", "spěšný prodej",
-    "rozvod", "výrazná sleva", "zlevněno", "cena k jednání", "cena dohodou",
+    "při rychlém jednání", "sleva při rychl", "stěhování do zahraničí", "spěšný prodej",
+    "výrazná sleva", "zlevněno", "cena k jednání", "cena dohodou",
 ])
+# "rozvod" jako slovo z textu nejde: ze 683 výskytů byly všechny rozvody elektřiny, vody a topení
+_MOTIVATED_RE = re.compile(r"\bspech(?:a|am|ame)\b|(?:z duvodu|kvuli|duvodem \w+ je|po) rozvodu?\b(?! (?:elektr|vod|top|plyn|tepl))")
 
 # --- rizika: neblokují, ale MUSÍ být ve zprávě vidět --- #
 RISK_KW: dict[str, tuple[str, ...]] = {
-    "share": _norm_all(["spoluvlastnický podíl", "ideální podíl", "id. podíl", "podíl 1/2", "podílu 1/2",
-                        "podíl o velikosti", "prodej podílu", "id. 1/2", "ideální 1/2"]),
-    "auction": _norm_all(["dražba", "dražby", "dražební", "aukce", "aukční"]),
     "tenant": _norm_all(["s nájemníkem", "nájemní smlouva na dobu", "pronajatý", "obsazený nájemník"]),
     "easement": _norm_all(["věcné břemeno", "věcným břemenem", "doživotní užívání", "služebnost"]),
     "coop": _norm_all(["družstevní", "převod členských práv", "převod družstevního podílu"]),
-    "attic": _norm_all(["půdní prostor", "půdní prostory", "k vybudování bytu", "nebytový prostor"]),
 }
+# Vážná rizika (půlí skóre a berou 🔥) se čtou v souvislosti. Dřív stačilo slovo, a tak 3 ze 4
+# "vážných rizik" byl běžný dům s půdou nebo byt s podílem na zahradě.
+_SHARE_RE = re.compile(r"spoluvlastnick\w+ podil\w*|idealni\w* (?:spoluvlastnick\w+ )?podil\w*|\bid\. ?(?:podil|1/)|podil\w* 1/2"
+                       r"|prodej podilu|podil\w* o velikosti|idealni 1/2|podilovem spoluvlastnictvi")
+_SHARE_EXTRA_BEFORE_RE = re.compile(r"soucasti|nalezi|spojen|patri|sklep|vcetne|pozemk|garaz|balkon|pudni|ktery nabizi")
+_SHARE_EXTRA_AFTER_RE = re.compile(r"^\W*(?:[\w/]+\W+){0,5}?na (?:\w+ ){0,2}?(?:zahrad|pozem|spolecn|predzahrad|pradeln|dvor|prilehl)")
+_AUCTION_RE = re.compile(r"predmet\w* (?:\w+ ){0,3}(?:drazb|aukc)|on-?line aukc|elektronick\w+ (?:aukc|drazb)|drazebni"
+                         r"|vyvolavaci cen|/drazba/|odkaz na (?:aukc|drazb)|\bdrazb[aouye]\b|\bv aukci\b|formou aukce")
+_AUCTION_MAYBE_RE = re.compile(r"vice zajemcu|muze \w+ vyuzit")      # "při více zájemcích proběhne aukce" = běžný prodej
+_ATTIC_RE = re.compile(r"k vybudovani bytu|nebytov\w+ (?:prostor|jednotk)\w*|\bpudni prostor\w*|\bjedna se (?:o )?pudu\b")
+_ATTIC_IS_IT_RE = re.compile(r"(?:veden|evidovan|zapsan|zkolaudovan|jedna se|prodej|prodeji|nabizime)\w*\W+(?:\w+\W+){0,4}$")
+_ATTIC_EXTRA_RE = re.compile(r"soucasti|nalezi|\btake\b|\bnavic\b|patri|sklep")
+
+# --- poptávka ("Koupím dům", "Nabídněte RD") není nabídka --- #
+_WANTED_RE = re.compile(
+    r"^\W*(?:poptavk|poptavam|shanim|koupim|koupime|kupim|vykoupim|hledam(?:e)? (?:\w+ ){0,3}(?:dum|domek|byt|chalup|ke koupi)"
+    r"|nabidnete (?:mi |nam )?(?:rd|rodinn|dum|domek|byt|chalup))")
 RISK_LABELS: dict[str, str] = {
     "share": "only a share of the property (podíl)",
     "auction": "auction (dražba/aukce)",
@@ -93,25 +129,65 @@ def condition_from_text(text: str | None) -> str | None:
     if not text:
         return None
     t = normalize(text)
-    if _any(NEEDS_RENO_KW, t):
-        return "needs_reno"
-    if _any(RENOVATED_KW, t):
+    for m in _NEEDS_RENO_RE.finditer(t):
+        if not (_NOT_WHOLE_BEFORE_RE.search(t[max(0, m.start() - 60):m.start()])
+                or _NOT_WHOLE_AFTER_RE.search(t[m.end():m.end() + 30])):
+            return "needs_reno"
+    if _RENOVATED_RE.search(t):
         return "renovated"
     if _any(ORIGINAL_STATE_KW, t):
         return "original"
     return None
 
 
+@lru_cache(maxsize=4096)
+def is_new_build_text(text: str | None) -> bool:
+    """Novostavba nebo developerský projekt podle popisu (jen když stav není strukturovaný)."""
+    # "k demolici, vhodné pro novostavbu rodinného domu" novostavba není
+    return bool(text) and bool(_NEW_BUILD_RE.search(normalize(text))) and condition_from_text(text) != "needs_reno"
+
+
 def is_motivated(text: str | None) -> bool:
-    return bool(text) and _any(MOTIVATED_KW, normalize(text))
+    if not text:
+        return False
+    t = normalize(text)
+    return _any(MOTIVATED_KW, t) or bool(_MOTIVATED_RE.search(t))
 
 
-def risks(text: str | None) -> list[str]:
-    """Klíče rizik nalezených v textu (pořadí dle RISK_KW)."""
+def looks_like_wanted(text: str | None) -> bool:
+    """Inzerát "koupím / sháním / nabídněte" (Bazoš): nic se neprodává."""
+    return bool(text) and bool(_WANTED_RE.search(normalize(text)[:150]))
+
+
+def _is_share(t: str) -> bool:
+    """Prodává se jen podíl? "Součástí je podíl na zahradě" u bytu riziko není."""
+    return any(not _SHARE_EXTRA_BEFORE_RE.search(t[max(0, m.start() - 60):m.start()])
+               and not _SHARE_EXTRA_AFTER_RE.search(t[m.end():m.end() + 70]) for m in _SHARE_RE.finditer(t))
+
+
+def _is_auction(t: str) -> bool:
+    return any(not _AUCTION_MAYBE_RE.search(t[max(0, m.start() - 90):m.start()]) for m in _AUCTION_RE.finditer(t))
+
+
+def _is_attic(t: str) -> bool:
+    """Prodává se půda nebo nebytový prostor? Půda jako příslušenství riziko není."""
+    for m in _ATTIC_RE.finditer(t):
+        before = t[max(0, m.start() - 60):m.start()]
+        if (m.start() < 60 or _ATTIC_IS_IT_RE.search(before)) and not _ATTIC_EXTRA_RE.search(before):
+            return True
+    return False
+
+
+def risks(text: str | None, kind: str = "byt") -> list[str]:
+    """Klíče rizik nalezených v textu. Půda u domu (`kind="dum"`) riziko není, je to výhoda."""
     if not text:
         return []
     t = normalize(text)
-    return [key for key, kws in RISK_KW.items() if _any(kws, t)]
+    found = [key for key, hit in (("share", _is_share), ("auction", _is_auction)) if hit(t)]
+    found += [key for key, kws in RISK_KW.items() if _any(kws, t)]
+    if kind == "byt" and _is_attic(t):
+        found.append("attic")
+    return found
 
 
 def house_subtype_from_text(text: str | None) -> str:

@@ -23,6 +23,16 @@ def price_steps(history: list[tuple[int | None, str]]) -> list[tuple[int, str]]:
     return steps
 
 
+def chain_history(row, members, history) -> list[tuple[int | None, str]]:
+    """Historie cen inzerátu i s jeho dřívějšími vloženími na stejném webu (smazaný a znovu
+    vložený inzerát). `history` = funkce (zdroj, id) -> [(cena, kdy)]."""
+    own = (row["source"], row["external_id"])
+    older = [m for m in members if m["source"] == row["source"] and (m["source"], m["external_id"]) != own
+             and m["first_seen"] < row["first_seen"]]
+    out = [(p, t) for m in older for p, t in history(m["source"], m["external_id"]) if t < row["first_seen"]]
+    return sorted(out, key=lambda x: x[1]) + list(history(*own))
+
+
 @dataclass(slots=True)
 class Listing:
     source: str                        # "sreality" | "realingo" | "bazos" | "reality_sumperk"
@@ -51,6 +61,10 @@ class Listing:
 
     # True = tento běh stáhl detail (popis/stav) -> uloží se detail_fetched_at
     detail_fetched: bool = False
+
+    # vyplní pipeline: kolikrát už byl stejný inzerát na tomto webu vložený dřív a od kdy
+    reposts: int = 0
+    first_posted: str | None = None
 
     # vyplní pipeline: (source, url) dalších portálů se stejnou nemovitostí
     duplicate_sources: list[tuple[str, str]] = field(default_factory=list)
@@ -98,9 +112,14 @@ class FetchResult:
     chyba stránky) a vrátil všechny inzeráty, které už v DB má. Jen pak jde říct,
     že inzerát, který chybí, z webu zmizel (prodaný / stažený). Bazoš je vždy False:
     čte jen nejnovější stránky celostátní kategorie.
+    `covered` = když full_scan není: okresy, které zdroj prošel celé (hodnota None), nebo od
+    nejlevnějšího do určité ceny (strop stránek). I tam jde poznat, že inzerát zmizel.
+    `full_kinds` = když full_scan není: typy ("byt", "dum"), které zdroj prošel celé.
     """
 
     listings: list[Listing]
     raw_count: int
     complete: bool = True
     full_scan: bool = False
+    covered: dict[str, float | None] = field(default_factory=dict)
+    full_kinds: set[str] = field(default_factory=set)

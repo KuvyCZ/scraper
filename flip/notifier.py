@@ -196,6 +196,8 @@ def _body(lst: Listing, res: ScoreResult) -> list[str]:
         extra.append(f"⏳ {since} (already up when first seen)")
     elif days >= 30:
         extra.append(f"⏳ {days} days on market")
+    if lst.reposts:
+        extra.append(f"🔁 ad deleted and posted again {lst.reposts}×, first seen {short_date(lst.first_posted)}")
     if res.motivated_text:
         extra.append("🏃 seller sounds motivated")
     lines.extend(extra)
@@ -277,6 +279,12 @@ def format_gone(row: Mapping[str, Any], steps: list[tuple[int, str]], days: int 
     return "\n".join(lines)
 
 
+def format_back_online(lst: Listing, res: ScoreResult, gone_at: str) -> str:
+    """🔁 nemovitost, o které přišlo 🏁 (zmizela), je zase v nabídce — prodej nejspíš nevyšel."""
+    head = f"🔁 <b>Back online</b> (it disappeared on {short_date(gone_at)}, so the sale may have fallen through)"
+    return "\n".join([head, header_title(lst, res), *_body(lst, res)])
+
+
 def format_favorite_change(lst: Listing, old_price: int, steps: list[tuple[int, str]]) -> str:
     """⭐ oblíbená nemovitost změnila cenu (i o méně než PRICE_DROP_ALERT_PCT)."""
     pct = ((lst.price or 0) / old_price - 1) * 100 if old_price else 0
@@ -345,6 +353,14 @@ def format_outage(name: str, days: int, new: list[tuple[Listing, ScoreResult]],
                   + format_summary_line(lst, res).partition(" ")[2] for lst, res, old in biggest]
     lines.append("\n/best, /latest and /drops show the rest. From now on you get each one as usual.")
     return "\n".join(lines)
+
+
+def format_no_kind(name: str, kind: str) -> str:
+    """⚠️ zdroj běží, ale jeden typ nemovitostí z něj vůbec nechodí."""
+    missing, other = ("flats", "houses") if kind == "byt" else ("houses", "flats")
+    return (f"⚠️ <b>{e(name)} shows no {missing}</b>\nIt has sent {other} but not a single {missing[:-1]} for two "
+            f"days. The address of its {missing} page has probably changed, so the program needs a fix. "
+            "Everything else keeps working.")
 
 
 def format_gone_digest(rows: list[tuple[Mapping[str, Any], int | None, bool, int | None]], top_n: int) -> str:

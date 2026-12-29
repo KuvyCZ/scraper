@@ -5,6 +5,8 @@ Pravidla notifikací:
   * Stejná nemovitost z jiného portálu -> nic (už odešla), LEDAŽE je tam levnější
     o >= PRICE_DROP_ALERT_PCT -> 📉.
   * Zlevnění už oznámené nemovitosti o >= PRICE_DROP_ALERT_PCT -> 📉.
+  * Tatáž nemovitost vložená znovu pod novým číslem -> nic nového, historie ceny pokračuje
+    (levnější = 📉). Když už přišlo 🏁, že zmizela, přijde 🔁 Back online.
   * PRVNÍ běh zdroje (prázdná DB) -> místo desítek zpráv jedno shrnutí s top N;
     ostatní se tiše uloží a ozvou se až při zlevnění.
   * Zdroj, který prošel celou nabídku (Sreality, Realingo, Reality Šumperk), označí
@@ -29,12 +31,11 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from flip.config import FlipConfig
-from flip.dedup import is_duplicate
 from flip.market import MarketData, analyze
 from flip.model import FetchResult, Listing
 from flip.notifier import (Notifier, format_drop, format_favorite_change, format_gone, format_new,
-                           format_catch_up, format_gone_digest, format_outage, format_price_shown,
-                           format_summary_line)
+                           format_back_online, format_catch_up, format_gone_digest, format_no_kind, format_outage,
+                           format_price_shown, format_summary_line)
 from flip.sanity import clean
 from flip.scoring import ScoreResult, score_listing
 from flip.sources import DISPLAY_NAMES, SOURCES
@@ -51,6 +52,10 @@ PRICE_HOLD_HOURS = {"realingo": 72}
 GONE_DIGEST_OVER = 8             # víc zmizelých v jednom běhu -> jedna zpráva místo osmi a více
 STALE_SAVE_HOURS = 24            # zdroj "běží", ale tak dlouho nic neuložil -> počítá se jako selhání
 MAX_FAILED_SHARE = 0.5           # víc vadných inzerátů v dávce = chyba programu, ne pár vadných inzerátů
+RELINK_DAYS = 3                  # tak dlouho se u nového inzerátu zkouší najít kopie nebo dřívější vložení
+NO_KIND_HOURS = 48               # zdroj tak dlouho nedává žádné domy (nebo byty) -> varování
+KIND_CHECK_MIN = 20              # jen když druhého typu dává dost, ať malý vzorek nestraší
+FIRST_KIND_OVER = 5              # první várka typu, který od zdroje ještě nepřišel -> shrnutí
 CATCH_UP_SEEN_DAYS = 14          # shrnutí po aktualizaci jen s inzeráty viděnými nedávno
 
 
@@ -73,7 +78,7 @@ class RunStats:
 
 def eligible(lst: Listing, cfg: FlipConfig) -> bool:
     """Má se o tomhle inzerátu vůbec posílat zpráva? (cenu řeší within_budget po skórování)"""
-    if cfg.skip_new_builds and is_new_build(lst.building_condition):
+    if cfg.skip_new_builds and is_new_build(lst.building_condition, lst.description):
         return False
     return lst.in_area and cfg.wants_kind(lst.kind) and cfg.area_ok(lst.area_m2)
 
@@ -113,12 +118,15 @@ def _report_gone(store: Store, notifier: Notifier, cfg: FlipConfig, rows: list) 
     """🏁 krátká zpráva, když zmizí nemovitost, o které už přišla zpráva — jen jednou
     a jen když není k vidění ani na jiném webu."""
     digest = []
+    quiet_before = store.meta_get(f"gone_quiet:{rows[0]['source']}") if rows else None
     for row in rows:
         key = store.cluster_of(row["source"], row["external_id"])
         sent = store.notified(key)
         favorite = store.is_favorite(key)
         if (sent is None and not favorite) or store.cluster_still_online(key, (row["source"], row["external_id"])):
             continue
+        if not favorite and quiet_before and row["last_seen"] < quiet_before:
+            continue                              # zmizel dávno, jen se to dřív nepoznalo
         members = store.cluster_members(key)
         earliest = min(members, key=lambda m: m["first_seen"])
         try:
@@ -139,18 +147,21 @@ def _report_gone(store: Store, notifier: Notifier, cfg: FlipConfig, rows: list) 
             notifier.send(text)
 
 
-def _link_duplicate(store: Store, lst: Listing) -> None:
+def _link_duplicate(store: Store, lst: Listing) -> tuple[str, str] | None:
     """Nový inzerát ve sledované obci (nebo ten, u kterého se právě objevila cena): je to
-    nemovitost, kterou už máme z jiného portálu? Spojí se i s jeho případnými kopiemi."""
+    nemovitost, kterou už máme z jiného portálu, nebo tentýž inzerát vložený znovu? Spojí se
+    i s jeho případnými kopiemi. Vrací (klíč shluku, kdy zmizela), když byla nemovitost
+    už označená jako zmizelá a teď je zpátky; jinak None."""
     row = store.get(*lst.key)
     if row is None or row["dup_of"]:
-        return
-    for cand in store.dedup_candidates(lst):
-        if is_duplicate(lst, cand):
-            canonical = cluster_key(cand["source"], cand["external_id"])
-            store.merge_cluster(cluster_key(*lst.key), canonical)
-            log.info("%s #%s = stejná nemovitost jako %s", lst.source, lst.external_id, canonical)
-            return
+        return None
+    linked = store.link_same_property(*lst.key, store.dedup_candidates(lst))
+    if linked is None:
+        return None
+    key, others = linked
+    log.info("%s #%s = stejná nemovitost jako %s", lst.source, lst.external_id,
+             ", ".join(f'{m["source"]}:{m["external_id"]}' for m in others[:3]))
+    return (key, max(m["gone_at"] for m in others)) if all(m["gone_at"] for m in others) else None
 
 
 def _price_pending(store: Store, lst: Listing) -> bool:
@@ -215,7 +226,16 @@ def _score(store: Store, lst: Listing, markets: dict[str, MarketData], cfg: Flip
     lst.code = store.code_of(key)
     members = store.cluster_members(key)
     cluster = {(m["source"], m["external_id"]) for m in members}
-    lst.duplicate_sources = [(m["source"], m["url"]) for m in members if (m["source"], m["external_id"]) != lst.key]
+    store.fill_from_cluster(lst, members)
+    elsewhere: dict[str, tuple[str, str]] = {}      # z každého jiného webu jen nejnovější, co není pryč
+    for m in members:
+        if m["source"] != lst.source and not m["gone_at"] and m["last_seen"] > elsewhere.get(m["source"], ("", ""))[0]:
+            elsewhere[m["source"]] = (m["last_seen"], m["url"])
+    lst.duplicate_sources = [(source, url) for source, (_, url) in sorted(elsewhere.items())]
+    own = next((m for m in members if (m["source"], m["external_id"]) == lst.key), None)
+    earlier = [m["first_seen"] for m in members
+               if own is not None and m["source"] == lst.source and m["first_seen"] < own["first_seen"]]
+    lst.reposts, lst.first_posted = len(earlier), min(earlier, default=None)
     earliest = min(members, key=lambda m: m["first_seen"], default=None)
     first_seen = earliest["first_seen"] if earliest is not None else None
     view = analyze(lst, markets[lst.kind], min_comps=cfg.min_comps, cluster=cluster)
@@ -245,14 +265,43 @@ def _clean_all(listings: list[Listing], source: str) -> list[Listing]:
     return out
 
 
+def _check_kinds(source: str, listings: list[Listing], store: Store, notifier: Notifier, cfg: FlipConfig) -> None:
+    """Hlídá, že zdroj dává byty i domy. Reality Šumperk od začátku nedala jediný dům (špatná
+    adresa kategorie) a nikdo o tom nevěděl.
+      * typ dva dny vůbec nechodí, i když druhý ano -> jedno varování ⚠️;
+      * typ, který od zdroje ještě nikdy nepřišel, najednou přijde -> jedno shrnutí jako při
+        prvním běhu zdroje místo desítek zpráv."""
+    for kind in ("byt", "dum"):
+        if not cfg.wants_kind(kind):
+            continue
+        n, flag = sum(1 for x in listings if x.kind == kind), f"no_kind:{source}:{kind}"
+        since = store.meta_get(flag)
+        if n:
+            if since:
+                store.meta_set(flag, None)
+            if n > FIRST_KIND_OVER and not store.has_kind(source, kind):
+                store.reset_baseline(source)
+        elif len(listings) >= KIND_CHECK_MIN:
+            if not since:
+                store.meta_set(flag, store.now().isoformat(timespec="seconds"))
+            elif since != "warned" and store.now() - datetime.fromisoformat(since) > timedelta(hours=NO_KIND_HOURS):
+                if notifier.send(format_no_kind(DISPLAY_NAMES.get(source, source), kind)):
+                    store.meta_set(flag, "warned")
+
+
 def process(result: FetchResult, source: str, store: Store, notifier: Notifier, cfg: FlipConfig) -> RunStats:
     stats = RunStats(source=source, fetched=len(result.listings))
-    stats.baseline = not store.baseline_done(source)
     listings = _clean_all(result.listings, source)
+    if store.baseline_done(source):
+        _check_kinds(source, listings, store, notifier, cfg)
+    stats.baseline = not store.baseline_done(source)
     outage = store.outage_since(source) if listings and not stats.baseline else None
 
     # 1) uložit všechno (i mimo oblast = data o trhu), u nových v oblasti hledat duplicity
     fav_changes: dict[str, tuple[Listing, int]] = {}      # oblíbené se změnou ceny -> zpráva
+    back: dict[str, str] = {}                             # shluk -> kdy zmizel; teď je zase online
+    to_link: list[Listing] = []
+    recent = (store.now() - timedelta(days=RELINK_DAYS)).isoformat(timespec="seconds")
     for lst in listings:
         # po výpadku nevíme, kdy přesně přibyl -> "online aspoň N dní" jako při prvním běhu
         prev, changed = store.upsert(lst, seen_at_start=stats.baseline or outage is not None)
@@ -262,14 +311,25 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
                 key = store.cluster_of(*lst.key)
                 if store.is_favorite(key):
                     fav_changes[key] = (lst, prev["price"])
-            if changed and prev["price"] is None and lst.price and lst.in_area:
-                _link_duplicate(store, lst)      # cena se objevila -> teprve teď jde poznat kopii
+            if lst.in_area and prev["gone_at"]:
+                back[store.cluster_of(*lst.key)] = prev["gone_at"]
+            # cena se objevila -> teprve teď jde poznat kopii; u čerstvých se to zkouší pár dní,
+            # protože starý inzerát někdy z webu zmizí až po vložení nového
+            if lst.in_area and ((changed and prev["price"] is None and lst.price) or prev["first_seen"] >= recent):
+                to_link.append(lst)
         elif lst.in_area:
-            _link_duplicate(store, lst)
+            to_link.append(lst)
+    # až po uložení celé dávky: teď je jasné, které starší inzeráty jsou pořád online
+    for lst in to_link:
+        if returned := _link_duplicate(store, lst):
+            back[returned[0]] = returned[1]
 
     # co v úplném průchodu chybí, z webu zmizelo (u Bazoše se to poznat nedá)
-    if result.full_scan:
-        gone = store.mark_gone(source, [k for k in ("byt", "dum") if cfg.wants_kind(k)])
+    if result.full_scan or result.covered or result.full_kinds:
+        # typ, ze kterého nepřišlo vůbec nic, se neposuzuje: to je spíš chyba webu než vyprodáno
+        kinds = [k for k in ("byt", "dum") if cfg.wants_kind(k) and any(x.kind == k for x in listings)
+                 and (result.full_scan or result.covered or k in result.full_kinds)]
+        gone = store.mark_gone(source, kinds, result.covered if result.covered and not result.full_scan else None)
         stats.gone = len(gone)
         _report_gone(store, notifier, cfg, gone)
     # hlavní inzerát zmizel nebo ho jeho web neukazuje, ale kopie jinde je online -> povede kopie
@@ -286,6 +346,7 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
     for lst in listings:
         if lst.in_area:
             stats.in_area += 1
+            store.fill_from_cluster(lst)              # stav a plocha od kopie ze Sreality
         if not eligible(lst, cfg):
             continue
         stats.eligible += 1
@@ -338,6 +399,10 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
                 store.mark_notified(key, lst.price, res.score)
                 stats.drops_sent += 1
                 fav_changes.pop(key, None)        # už přišla 📉, ⭐ by to jen opakovala
+        elif key in back and not outage and not stats.baseline:
+            if notifier.send(_with_budget_note(format_back_online(lst, res, back[key]), lst, res, cfg),
+                             similar_key=lst.key):
+                store.mark_notified(key, lst.price or last, res.score)
         elif key != cluster_key(*lst.key):
             stats.duplicates += 1
 

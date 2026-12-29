@@ -48,15 +48,15 @@ def similar_listings(store: Store, row: sqlite3.Row, window_days: int,
     since = iso(store.now() - timedelta(days=window_days))
     own_cluster = row["dup_of"] or f'{row["source"]}:{row["external_id"]}'
     candidates = [
-        r for r in store.conn.execute(
+        r for r in store.with_cluster_facts(store.conn.execute(
             """SELECT * FROM listings
                WHERE kind = ? AND town IS NOT NULL AND last_seen >= ? AND dup_of IS NULL
                  AND price > 0 AND area_m2 BETWEEN ? AND ?""",
             (row["kind"], since, lo, hi),
-        )
+        ).fetchall())
         if f'{r["source"]}:{r["external_id"]}' != own_cluster
         and SANE_PPM2[0] <= r["price"] / r["area_m2"] <= SANE_PPM2[1]
-        and not is_new_build(r["building_condition"])          # novostavby = jiný trh
+        and not is_new_build(r["building_condition"], r["description"])          # novostavby = jiný trh
         and (keep is None or keep(r))
     ]
     in_town = [r for r in candidates if r["town"] == row["town"]]
