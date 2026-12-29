@@ -129,8 +129,9 @@ class BackgroundBotTests(unittest.TestCase):
             if method == "getUpdates":
                 if updates:
                     return updates.pop()
-                answered.wait(5)
-                return {"ok": True, "result": []}
+                # vlákno bota žije do konce všech testů -> musí tu spát jako skutečný Telegram,
+                # jinak naprázdno točí procesor a celá sada testů trvá místo sekund desítky minut
+                threading.Event().wait()
             return {"ok": True}
 
         def send(text, **kw):
