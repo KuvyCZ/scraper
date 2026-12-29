@@ -41,7 +41,7 @@ def is_placeholder_price(price: int | None) -> bool:
     Realitky ji dávají místo ceny ("na dotaz"); skutečná cena tak nevypadá."""
     if not price:
         return False
-    digits = [int(d) for d in str(price)]
+    digits = [int(d) for d in str(round(price))]
     up = down = 1
     for a, b in zip(digits, digits[1:]):
         up = up + 1 if b == a + 1 else 1

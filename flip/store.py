@@ -21,6 +21,8 @@ Tabulky:
   source_health  selhání zdroje v kuse (jedno varování, ne každý běh) + jestli už
                  proběhl první (baseline) běh.
   meta           jednorázové opravy dat (_fixups) a jejich čas; nezávislé na PRAGMA user_version.
+                 Také výpadky: "outage:<zdroj>" = od kdy nic neukládal (než odejde shrnutí),
+                 "resumed:<zdroj>" = kdy se naposledy vrátil.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from flip.towns import _PSC_RE, DEFAULT_PSC, match_town, match_town_by_psc, norm
 GONE_TRACKED_SOURCES = ("sreality", "realingo", "reality_sumperk")
 GONE_AFTER_HOURS = 48            # chybí aspoň tak dlouho -> zmizel (ne jen výpadek jednoho běhu)
 GONE_MAX_SHARE = 0.30            # víc než 30 % nabídky naráz = chyba webu, ne vlna prodejů
+OUTAGE_HOURS = 48                # zdroj tak dlouho nic neuložil -> výpadek: návrat jedním shrnutím
 DETAIL_REFRESH_DAYS = 14         # detail inzerátu ve sledované obci znovu po 2 týdnech
 DETAIL_REFRESH_PER_RUN = 30      # max znovu-čtených detailů na běh zdroje (běh zůstane krátký)
 DETAIL_REFRESH_SEEN_DAYS = 3     # jen inzeráty, které zdroj nedávno ukázal (jinak se detail nepřečte nikdy)
@@ -388,6 +391,9 @@ class Store:
         kinds = list(kinds)
         if source not in GONE_TRACKED_SOURCES or not kinds:
             return []
+        resumed = self.meta_get(f"resumed:{source}")
+        if resumed and self.now() - datetime.fromisoformat(resumed) < timedelta(hours=GONE_AFTER_HOURS):
+            return []       # po výpadku je "neviděný 48 h" všechno -> nejdřív 48 h znovu sledovat
         marks = ",".join("?" * len(kinds))
         cutoff = iso(self.now() - timedelta(hours=GONE_AFTER_HOURS))
         online = self.conn.execute(
@@ -416,6 +422,27 @@ class Store:
     def price_steps(self, source: str, external_id: str) -> list[tuple[int, str]]:
         """Ceny v čase bez "cena na dotaz" a bez opakování: [(cena, kdy), …]."""
         return price_steps(self.price_history(source, external_id))
+
+    def last_saved(self, source: str) -> datetime | None:
+        """Kdy se naposledy uložil nějaký inzerát zdroje. Na rozdíl od source_health.last_run_at
+        to prozradí i běh, který web přečetl, ale nic neuložil."""
+        row = self.conn.execute("SELECT MAX(last_seen) AS t FROM listings WHERE source = ?", (source,)).fetchone()
+        return datetime.fromisoformat(row["t"]) if row and row["t"] else None
+
+    def outage_since(self, source: str) -> datetime | None:
+        """Volá se před uložením běhu. Vrací, od kdy zdroj nic neukládal, když to je aspoň
+        OUTAGE_HOURS, jinak None. Pamatuje si to v meta, dokud neodejde shrnutí (end_outage)."""
+        if stored := self.meta_get(f"outage:{source}"):
+            return datetime.fromisoformat(stored)
+        last = self.last_saved(source)
+        if last is None or self.now() - last < timedelta(hours=OUTAGE_HOURS):
+            return None
+        self.meta_set(f"outage:{source}", iso(last))
+        self.meta_set(f"resumed:{source}", iso(self.now()))
+        return last
+
+    def end_outage(self, source: str) -> None:
+        self.meta_set(f"outage:{source}", None)
 
     def _record_price(self, lst: Listing, now: str) -> None:
         self.conn.execute(

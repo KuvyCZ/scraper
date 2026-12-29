@@ -55,6 +55,12 @@ class Listing:
     # vyplní pipeline: (source, url) dalších portálů se stejnou nemovitostí
     duplicate_sources: list[tuple[str, str]] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        # Sreality posílá cenu jako desetinné číslo (4990000.0). SQLite ji uloží jako celé, ale
+        # kód, který čte číslice ceny, na tečce spadl -> dál jde vždy celé číslo.
+        if self.price is not None:
+            self.price = round(self.price)
+
     @property
     def key(self) -> tuple[str, str]:
         return (self.source, self.external_id)

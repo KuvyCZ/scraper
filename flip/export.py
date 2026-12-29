@@ -195,7 +195,14 @@ def cmd_status(message: dict[str, Any], store: Store, cfg: FlipConfig, notifier:
         last = (h["last_run_at"] or "never")[:16].replace("T", " ")
         fails = h["consecutive_failures"]
         name = e(DISPLAY_NAMES.get(h["source"], h["source"]))
-        lines.append(f"{'⚠️' if fails else '✅'} {name}: last run {last} UTC"
+        saved = store.last_saved(h["source"])       # běh "v pořádku", který nic neuložil, taky není v pořádku
+        stale = saved is not None and store.now() - saved > timedelta(days=1)
+        day_ago = (store.now() - timedelta(days=1)).isoformat(timespec="seconds")
+        seen = store.conn.execute("SELECT COUNT(*) FROM listings WHERE source = ? AND last_seen >= ?",
+                                  (h["source"], day_ago)).fetchone()[0]
+        lines.append(f"{'⚠️' if fails or stale else '✅'} {name}: last run {last} UTC, "
+                     + (f"<b>nothing saved since {saved:%d.%m. %H:%M}</b>" if stale
+                        else f"{seen} listings seen in 24 h")
                      + (f", failed {fails}× in a row" if fails else ""))
     if version := os.environ.get("APP_VERSION"):
         lines.append(f"🏷 version {e(version)}")

@@ -28,7 +28,12 @@ Change the list with `BAZOS_PSC` in `.env` (see `.env.example`).
 - **⚠️ Suspiciously low price** (under a quarter of what similar listings cost per m²: usually a share,
   an auction, a euro price or a typo): sent with a warning, but no flip estimate and never 🔥.
   Made-up prices like 1 234 567 or 13 987 654 Kč and prices in euro count as "price on request".
-- **⚠️ A warning** if a site fails 3 runs in a row (sent once, not every run).
+- **⚠️ A warning** if a site fails 3 runs in a row (sent once, not every run). A run that reads the
+  site but can't save its listings counts as failed too, and so does a site that saves nothing for a
+  day. `/status` shows how many listings each site gave in the last 24 hours.
+- **🔄 One summary after a break:** when a site comes back after 2+ days without data (an error, or
+  the NAS was off), you get one message with the best new listings and biggest price drops instead of
+  one for each. When more than 8 listings you were sent disappear at once, that's one message too.
 - **🔎 Similar nearby button** under each listing: tap it and the bot replies with comparable
   listings in the same town (same type, similar size), their price per m² and how this one compares.
   Works while the app is running (`python main.py`), only in your own chat.

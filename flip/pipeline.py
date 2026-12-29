@@ -13,6 +13,10 @@ Pravidla notifikací:
     změna webu; po N selháních v kuse přijde jedno varování.
   * Realingo u nových inzerátů ~2 dny skrývá cenu -> zpráva počká, až ji ukáže (nejdéle
     PRICE_HOLD_HOURS). Když už zpráva odešla bez ceny a cena se objeví, přijde 💰.
+  * Běh, který web přečte, ale inzeráty nezpracuje nebo neuloží, je taky selhání. (Od 16. do
+    29. 12. 2026 Sreality padala na desetinné ceně AŽ PO zápisu "běh v pořádku": 13 dní bez
+    jediného inzerátu a bez varování.)
+  * Po výpadku (zdroj 48+ h nic neuložil) přijde jedno shrnutí 🔄, ne zpráva za každý inzerát.
   * Novostavby a projekty se neposílají (SKIP_NEW_BUILDS) — flip z nich neuděláš.
 """
 
@@ -22,13 +26,15 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Callable
 
 from flip.config import FlipConfig
 from flip.dedup import is_duplicate
 from flip.market import MarketData, analyze
 from flip.model import FetchResult, Listing
 from flip.notifier import (Notifier, format_drop, format_favorite_change, format_gone, format_new,
-                           format_catch_up, format_price_shown, format_summary_line)
+                           format_catch_up, format_gone_digest, format_outage, format_price_shown,
+                           format_summary_line)
 from flip.sanity import clean
 from flip.scoring import ScoreResult, score_listing
 from flip.sources import DISPLAY_NAMES, SOURCES
@@ -42,6 +48,9 @@ HOT_DETAIL_ON_BASELINE = 5
 # Realingo ukazuje cenu nového inzerátu až po ~48 h (prosinec 2026: medián 48 h, u třetiny
 # nových inzerátů). Zpráva bez ceny = skóre jen ze stavu a když se cena objevila, nepřišlo nic.
 PRICE_HOLD_HOURS = {"realingo": 72}
+GONE_DIGEST_OVER = 8             # víc zmizelých v jednom běhu -> jedna zpráva místo osmi a více
+STALE_SAVE_HOURS = 24            # zdroj "běží", ale tak dlouho nic neuložil -> počítá se jako selhání
+MAX_FAILED_SHARE = 0.5           # víc vadných inzerátů v dávce = chyba programu, ne pár vadných inzerátů
 CATCH_UP_SEEN_DAYS = 14          # shrnutí po aktualizaci jen s inzeráty viděnými nedávno
 
 
@@ -103,6 +112,7 @@ def load_markets(store: Store, cfg: FlipConfig) -> dict[str, MarketData]:
 def _report_gone(store: Store, notifier: Notifier, cfg: FlipConfig, rows: list) -> None:
     """🏁 krátká zpráva, když zmizí nemovitost, o které už přišla zpráva — jen jednou
     a jen když není k vidění ani na jiném webu."""
+    digest = []
     for row in rows:
         key = store.cluster_of(row["source"], row["external_id"])
         sent = store.notified(key)
@@ -115,9 +125,18 @@ def _report_gone(store: Store, notifier: Notifier, cfg: FlipConfig, rows: list) 
             days = (datetime.fromisoformat(row["gone_at"]) - datetime.fromisoformat(earliest["first_seen"])).days
         except (TypeError, ValueError):
             days = None
-        notifier.send(format_gone(row, store.price_steps(row["source"], row["external_id"]), days,
-                                  bool(earliest["seen_at_start"]), sent["score"] if sent else None, cfg.hot_score,
-                                  code=store.code_of(key), favorite=favorite))
+        text = format_gone(row, store.price_steps(row["source"], row["external_id"]), days,
+                           bool(earliest["seen_at_start"]), sent["score"] if sent else None, cfg.hot_score,
+                           code=store.code_of(key), favorite=favorite)
+        if favorite:
+            notifier.send(text)                   # oblíbená má vždy vlastní zprávu
+        else:
+            digest.append((text, (row, days, bool(earliest["seen_at_start"]), store.code_of(key))))
+    if len(digest) > GONE_DIGEST_OVER:
+        notifier.send(format_gone_digest([item for _, item in digest], cfg.baseline_top_n))
+    else:
+        for text, _ in digest:
+            notifier.send(text)
 
 
 def _link_duplicate(store: Store, lst: Listing) -> None:
@@ -208,15 +227,35 @@ def _score(store: Store, lst: Listing, markets: dict[str, MarketData], cfg: Flip
     return key, res
 
 
+def _clean_all(listings: list[Listing], source: str) -> list[Listing]:
+    """Kontrola hodnot; vadný inzerát se přeskočí. Když je vadná většina, je chyba v programu
+    nebo se změnil web -> výjimka, ať se to počítá jako selhání a přijde varování."""
+    out, failed, last_error = [], 0, None
+    for raw in listings:
+        try:
+            lst = clean(raw)
+        except Exception as exc:  # noqa: BLE001 – jeden vadný inzerát nesmí shodit celý zdroj
+            log.warning("%s #%s: kontrola selhala, přeskakuji: %s", source, raw.external_id, exc)
+            failed, last_error = failed + 1, exc
+            continue
+        if lst is not None:
+            out.append(lst)
+    if failed > MAX_FAILED_SHARE * len(listings):
+        raise RuntimeError(f"{failed} of {len(listings)} listings could not be read: {last_error}")
+    return out
+
+
 def process(result: FetchResult, source: str, store: Store, notifier: Notifier, cfg: FlipConfig) -> RunStats:
     stats = RunStats(source=source, fetched=len(result.listings))
     stats.baseline = not store.baseline_done(source)
-    listings = [lst for lst in map(clean, result.listings) if lst is not None]
+    listings = _clean_all(result.listings, source)
+    outage = store.outage_since(source) if listings and not stats.baseline else None
 
     # 1) uložit všechno (i mimo oblast = data o trhu), u nových v oblasti hledat duplicity
     fav_changes: dict[str, tuple[Listing, int]] = {}      # oblíbené se změnou ceny -> zpráva
     for lst in listings:
-        prev, changed = store.upsert(lst, seen_at_start=stats.baseline)
+        # po výpadku nevíme, kdy přesně přibyl -> "online aspoň N dní" jako při prvním běhu
+        prev, changed = store.upsert(lst, seen_at_start=stats.baseline or outage is not None)
         if prev is not None:
             store.fill_from_stored(lst)
             if changed and prev["price"] and lst.price and not stats.baseline:
@@ -242,6 +281,8 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
 
     # 3) skóre + rozhodnutí o zprávě
     baseline_items: list[tuple[Listing, ScoreResult]] = []
+    outage_new: list[tuple[str, Listing, ScoreResult]] = []
+    outage_drops: list[tuple[str, Listing, ScoreResult, int]] = []
     for lst in listings:
         if lst.in_area:
             stats.in_area += 1
@@ -269,6 +310,8 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
                 stats.duplicates += 1
             if stats.baseline:
                 baseline_items.append((lst, res))
+            elif outage:
+                outage_new.append((key, lst, res))
             elif notifier.send(_with_budget_note(format_new(lst, res), lst, res, cfg), similar_key=lst.key):
                 store.mark_notified(key, lst.price, res.score)
                 stats.new_sent += 1
@@ -285,6 +328,9 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
                 stats.prices_shown += not silent
             continue
         if lst.price and last and lst.price <= last * (1 - cfg.price_drop_alert_pct / 100):
+            if outage:
+                outage_drops.append((key, lst, res, last))
+                continue
             # oznámená cena v historii TOHOTO inzerátu není -> pochází z jiného webu
             other_site = last not in {p for p, _ in store.price_history(*lst.key)}
             text = format_drop(lst, res, last, other_site=other_site)
@@ -300,7 +346,12 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
         lst.code = store.code_of(key)
         notifier.send(format_favorite_change(lst, old, store.price_steps(*lst.key)), similar_key=lst.key)
 
-    # 4) první běh: jedno shrnutí místo záplavy
+    # 4) návrat po výpadku nebo první běh: jedno shrnutí místo záplavy
+    if outage:
+        if not result.complete:
+            log.info("%s: návrat po výpadku ještě není kompletní, shrnutí pošlu, až bude", source)
+        elif _send_outage(source, outage, outage_new, outage_drops, store, notifier, cfg):
+            store.end_outage(source)
     if stats.baseline:
         if not result.complete:
             # část inzerátů ještě čeká na detail -> shrnutí až z úplného seznamu (jinak by
@@ -316,6 +367,24 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
         stats.duplicates, stats.gone, stats.held, stats.prices_shown, " | PRVNÍ BĚH" if stats.baseline else "",
     )
     return stats
+
+
+def _send_outage(
+    source: str, since: datetime, new: list[tuple[str, Listing, ScoreResult]],
+    drops: list[tuple[str, Listing, ScoreResult, int]], store: Store, notifier: Notifier, cfg: FlipConfig,
+) -> bool:
+    """🔄 shrnutí po výpadku. False = neodešlo -> nic se neoznačí a příští běh to zkusí znovu."""
+    days = max(1, (store.now() - since).days)
+    items = [(lst, res) for _, lst, res in new]
+    if not notifier.send(format_outage(DISPLAY_NAMES.get(source, source), days, items,
+                                       [(lst, res, old) for _, lst, res, old in drops], cfg.baseline_top_n)):
+        return False
+    for key, lst, res in [*new, *(d[:3] for d in drops)]:
+        store.mark_notified(key, lst.price, res.score)
+    hot = sorted((x for x in items if x[1].hot), key=lambda x: x[1].score or 0, reverse=True)
+    for lst, res in hot[:HOT_DETAIL_ON_BASELINE]:
+        notifier.send(_with_budget_note(format_new(lst, res), lst, res, cfg), similar_key=lst.key)
+    return True
 
 
 def _send_baseline(
@@ -357,12 +426,27 @@ def run_source(source: str, cfg: FlipConfig, notifier: Notifier, store: Store) -
         if result.raw_count == 0:
             raise RuntimeError("source returned 0 listings — site down or layout changed")
     except Exception as exc:  # noqa: BLE001 – pád jednoho zdroje nesmí shodit ostatní
-        failures = store.record_failure(source, str(exc))
-        log.error("%s: běh selhal (%d× v kuse): %s", source, failures, exc)
-        if store.should_warn(source, cfg.source_failure_alert_threshold):
-            if notifier.send_failure_warning(source, failures, str(exc)):
-                store.mark_warned(source)
-        return RunStats(source=source, error=str(exc))
+        log.error("%s: běh selhal: %s", source, exc)
+        return _failed(source, exc, store, cfg, notifier.send_failure_warning)
 
+    # "v pořádku" až po zpracování a uložení, jinak pád tady nikdo nepozná
+    try:
+        stats = process(result, source, store, notifier, cfg)
+        saved = store.last_saved(source)
+        if saved and store.now() - saved > timedelta(hours=STALE_SAVE_HOURS):
+            raise RuntimeError(f"no listing saved since {saved:%Y-%m-%d %H:%M} UTC, although the site returned "
+                               f"{result.raw_count}")
+    except Exception as exc:  # noqa: BLE001
+        store.conn.rollback()
+        log.exception("%s: inzeráty stažené, ale zpracování selhalo", source)
+        return _failed(source, exc, store, cfg, notifier.send_crash_warning)
     store.record_success(source)
-    return process(result, source, store, notifier, cfg)
+    return stats
+
+
+def _failed(source: str, exc: Exception, store: Store, cfg: FlipConfig, warn: Callable[[str, int, str], bool]) -> RunStats:
+    """Zapíše selhání a po N v kuse pošle (jedno) varování."""
+    failures = store.record_failure(source, str(exc))
+    if store.should_warn(source, cfg.source_failure_alert_threshold) and warn(source, failures, str(exc)):
+        store.mark_warned(source)
+    return RunStats(source=source, error=str(exc))
