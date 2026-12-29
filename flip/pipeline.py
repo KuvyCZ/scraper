@@ -301,10 +301,13 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
     fav_changes: dict[str, tuple[Listing, int]] = {}      # oblíbené se změnou ceny -> zpráva
     back: dict[str, str] = {}                             # shluk -> kdy zmizel; teď je zase online
     to_link: list[Listing] = []
+    added: set[tuple[str, str]] = set()
     recent = (store.now() - timedelta(days=RELINK_DAYS)).isoformat(timespec="seconds")
     for lst in listings:
         # po výpadku nevíme, kdy přesně přibyl -> "online aspoň N dní" jako při prvním běhu
         prev, changed = store.upsert(lst, seen_at_start=stats.baseline or outage is not None)
+        if prev is None or (outage and prev["first_seen"] > outage.isoformat(timespec="seconds")):
+            added.add(lst.key)
         if prev is not None:
             store.fill_from_stored(lst)
             if changed and prev["price"] and lst.price and not stats.baseline:
@@ -337,7 +340,9 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
 
     # 2) trh až po uložení dávky (nové inzeráty už jsou ve srovnání)
     markets = load_markets(store, cfg)
-    catch_up = set() if stats.baseline else _send_catch_up(store, notifier, cfg, markets)
+    # po výpadku až příště: co přibylo mezitím, patří do shrnutí o návratu zdroje, ne o aktualizaci
+    catch_up = set() if stats.baseline or outage else _send_catch_up(store, notifier, cfg, markets)
+    catch_up_later = bool(outage and store.meta_get("catch_up"))
 
     # 3) skóre + rozhodnutí o zprávě
     baseline_items: list[tuple[Listing, ScoreResult]] = []
@@ -361,7 +366,7 @@ def process(result: FetchResult, source: str, store: Store, notifier: Notifier, 
 
         done = store.notified(key)
         if done is None:
-            if key in catch_up:
+            if key in catch_up or (catch_up_later and lst.key not in added):
                 continue                          # čeká na shrnutí 🔄 po aktualizaci
             if not stats.baseline and _price_pending(store, lst):
                 stats.held += 1                   # Realingo cenu ukáže do ~2 dnů -> zpráva až s ní

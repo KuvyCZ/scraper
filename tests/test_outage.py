@@ -160,6 +160,22 @@ class RecoveryTests(OutageCase):
         self.run_source(self.back)
         self.assertEqual(self.store.get("sreality", "n1")["seen_at_start"], 1)
 
+    def test_new_listings_are_not_taken_by_the_update_summary(self):
+        """Aktualizace a návrat Sreality přišly naráz: nové inzeráty patří do shrnutí o návratu."""
+        old = make(eid="old", price=4_100_000, area=95, subtype="4+1")
+        self.store.upsert(old)
+        self.store.conn.execute("UPDATE listings SET first_seen = ?, last_seen = ? WHERE external_id = 'old'",
+                                (START.isoformat(timespec="seconds"),) * 2)
+        self.store.meta_set("catch_up", "1")
+        self.notifier.sent.clear()
+        self.run_source([old, *self.back])
+        self.assertIn("is back after", self.notifier.sent[0])
+        self.assertFalse(any("After the update" in m for m in self.notifier.sent))
+        self.later(minutes=30)
+        self.notifier.sent.clear()
+        self.run_source([old, *self.back])
+        self.assertIn("After the update: 1 listing", self.notifier.sent[0])
+
     def test_short_gap_is_not_an_outage(self):
         store = Store(":memory:")
         self.addCleanup(store.close)
